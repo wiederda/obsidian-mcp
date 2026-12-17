@@ -1,0 +1,496 @@
+// Package storage is the central SQLite persistence layer of obsidian-mcp.
+//
+// It is the only package that opens SQLite connections or executes SQL. The
+// database stores application data that supplements the Obsidian vault
+// (currently search invocations, result identities and explicit feedback); it
+// never stores complete Markdown files.
+//
+// The driver is modernc.org/sqlite, a pure Go implementation that works on
+// Windows and Linux without CGO. The database uses WAL mode, a busy timeout
+// and a single serialized connection per process, and is safe for concurrent
+// use by multiple goroutines and processes sharing the local database file.
+package storage
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // pure Go SQLite driver (no CGO)
+)
+
+// BusyTimeoutMs is how long SQLite waits for a lock held by another
+// connection before returning SQLITE_BUSY.
+const BusyTimeoutMs = 5000
+
+// SchemaVersion is the newest schema version known to this binary.
+const SchemaVersion = 2
+
+// Sentinel errors for feedback lookups.
+var (
+	// ErrSearchNotFound means the search ID is not recorded.
+	ErrSearchNotFound = errors.New("storage: search not found")
+	// ErrResultNotFound means the result ID is not recorded for any search.
+	ErrResultNotFound = errors.New("storage: result not found")
+	// ErrResultMismatch means the result ID exists, but belongs to another
+	// search than the given search ID.
+	ErrResultMismatch = errors.New("storage: result does not belong to search")
+)
+
+// DB is a handle to the central SQLite database.
+type DB struct {
+	db   *sql.DB
+	path string
+}
+
+// SearchRecord describes one recorded search invocation.
+type SearchRecord struct {
+	SearchID  string
+	Query     string
+	Mode      string
+	Folder    string
+	CreatedAt time.Time
+}
+
+// SearchResultRecord describes one result of a search invocation. Only the
+// identity, path and content revision are stored, never the content itself.
+type SearchResultRecord struct {
+	SearchID   string
+	ResultID   string
+	Path       string
+	DocumentID string
+	Revision   string
+}
+
+// FeedbackRecord is one immutable feedback event.
+type FeedbackRecord struct {
+	ID          int64
+	SearchID    string
+	ResultID    string
+	Path        string
+	DocumentID  string
+	ContentHash string
+	Rating      string
+	Reason      string
+	CreatedAt   time.Time
+}
+
+// RatingCount is the number of feedback events with one rating value,
+// optionally grouped by a document path and content hash.
+type RatingCount struct {
+	Path        string
+	ContentHash string
+	Rating      string
+	Count       int
+}
+
+// migrations lists the schema migrations in order. Index i upgrades the
+// schema from version i to version i+1. Migrations are applied transactionally
+// and never re-applied; the current version is kept in PRAGMA user_version.
+var migrations = []string{
+	// Migration 1 (version 1): search history and the identity of the
+	// results returned by each recorded search.
+	`
+CREATE TABLE searches (
+	search_id      TEXT PRIMARY KEY,
+	query          TEXT NOT NULL,
+	mode           TEXT NOT NULL,
+	folder         TEXT NOT NULL DEFAULT '',
+	created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE search_results (
+	search_id   TEXT NOT NULL REFERENCES searches(search_id) ON DELETE CASCADE,
+	result_id   TEXT NOT NULL,
+	path        TEXT NOT NULL,
+	document_id TEXT NOT NULL,
+	revision    TEXT NOT NULL,
+	PRIMARY KEY (search_id, result_id)
+);
+
+CREATE INDEX idx_search_results_result ON search_results(result_id);
+`,
+	// Migration 2 (version 2): feedback events. Events are append-only and
+	// are associated with the concrete search result they rated.
+	`
+CREATE TABLE feedback (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	search_id    TEXT NOT NULL,
+	result_id    TEXT NOT NULL,
+	path         TEXT NOT NULL,
+	document_id  TEXT NOT NULL,
+	content_hash TEXT NOT NULL,
+	rating       TEXT NOT NULL CHECK (rating IN ('useful', 'not_useful', 'neutral')),
+	reason       TEXT NOT NULL DEFAULT '',
+	created_at   INTEGER NOT NULL,
+	FOREIGN KEY (search_id, result_id) REFERENCES search_results(search_id, result_id)
+);
+
+CREATE INDEX idx_feedback_path ON feedback(path);
+CREATE INDEX idx_feedback_path_hash ON feedback(path, content_hash);
+CREATE INDEX idx_feedback_search_result ON feedback(search_id, result_id);
+`,
+}
+
+// Open opens (creating it if necessary) the SQLite database at path, enables
+// WAL mode, busy timeout and foreign keys, and applies pending migrations.
+// An existing corrupt or inaccessible database file is reported as an error
+// and is never overwritten or silently replaced.
+func Open(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("storage: database path must not be empty")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot resolve database path %q: %w", path, err)
+	}
+	if info, err := os.Stat(abs); err == nil {
+		if info.IsDir() {
+			return nil, fmt.Errorf("storage: database path %q is a directory", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("storage: cannot access database path %q: %w", path, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return nil, fmt.Errorf("storage: cannot create database directory: %w", err)
+	}
+
+	db, err := sql.Open("sqlite", abs)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot open database %q: %w", path, err)
+	}
+	// One connection per process serializes writes deterministically inside
+	// this process; WAL and busy_timeout coordinate across processes.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	fail := func(err error) (*DB, error) {
+		_ = db.Close()
+		return nil, err
+	}
+
+	if err := db.Ping(); err != nil {
+		return fail(fmt.Errorf("storage: cannot connect to database %q: %w", path, err))
+	}
+	for _, pragma := range []string{
+		fmt.Sprintf("PRAGMA busy_timeout = %d", BusyTimeoutMs),
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA synchronous = NORMAL",
+		"PRAGMA foreign_keys = ON",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			return fail(fmt.Errorf("storage: cannot configure database %q: %w", path, err))
+		}
+	}
+	// Reading the SQLite version forces SQLite to parse the database header,
+	// so a corrupt file is detected here instead of on the first query.
+	if _, err := sqliteVersion(db); err != nil {
+		return fail(fmt.Errorf("storage: database %q is not usable: %w", path, err))
+	}
+
+	s := &DB{db: db, path: abs}
+	if err := s.migrate(); err != nil {
+		return fail(err)
+	}
+	return s, nil
+}
+
+// Close closes the database connection cleanly.
+func (s *DB) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Path returns the absolute path of the database file.
+func (s *DB) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+// SQLiteVersion returns the version of the embedded SQLite library.
+func (s *DB) SQLiteVersion() (string, error) {
+	return sqliteVersion(s.db)
+}
+
+func sqliteVersion(db *sql.DB) (string, error) {
+	var version string
+	if err := db.QueryRow(`SELECT sqlite_version()`).Scan(&version); err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+// SchemaVersion returns the schema version stored in the database.
+func (s *DB) SchemaVersion() (int, error) {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("storage: cannot read schema version: %w", err)
+	}
+	return version, nil
+}
+
+// CheckIntegrity runs SQLite's integrity_check and returns an error when the
+// database is corrupted.
+func (s *DB) CheckIntegrity() error {
+	rows, err := s.db.Query(`PRAGMA integrity_check`)
+	if err != nil {
+		return fmt.Errorf("storage: integrity check failed: %w", err)
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return fmt.Errorf("storage: integrity check failed: %w", err)
+		}
+		if line != "ok" {
+			problems = append(problems, line)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: integrity check failed: %w", err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("storage: integrity check failed: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func (s *DB) migrate() error {
+	version, err := s.SchemaVersion()
+	if err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		return fmt.Errorf("storage: database schema version %d is newer than the supported version %d", version, len(migrations))
+	}
+	for next := version + 1; next <= len(migrations); next++ {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf("storage: cannot start migration %d: %w", next, err)
+		}
+		if _, err := tx.Exec(migrations[next-1]); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("storage: migration %d failed: %w", next, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", next)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("storage: cannot set schema version %d: %w", next, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("storage: cannot commit migration %d: %w", next, err)
+		}
+	}
+	return nil
+}
+
+// RecordSearch stores one search invocation and the identities of its
+// results in a single transaction.
+func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error {
+	if strings.TrimSpace(rec.SearchID) == "" {
+		return errors.New("storage: search ID must not be empty")
+	}
+	createdAt := rec.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("storage: cannot record search: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`INSERT INTO searches (search_id, query, mode, folder, created_at) VALUES (?, ?, ?, ?, ?)`,
+		rec.SearchID, rec.Query, rec.Mode, rec.Folder, createdAt.UTC().UnixNano(),
+	); err != nil {
+		return fmt.Errorf("storage: cannot record search: %w", err)
+	}
+	for _, r := range results {
+		if r.ResultID == "" || r.Path == "" {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO search_results (search_id, result_id, path, document_id, revision) VALUES (?, ?, ?, ?, ?)`,
+			rec.SearchID, r.ResultID, r.Path, r.DocumentID, r.Revision,
+		); err != nil {
+			return fmt.Errorf("storage: cannot record search result: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: cannot record search: %w", err)
+	}
+	return nil
+}
+
+// LookupSearchResult validates that searchID and resultID belong together and
+// returns the stored result identity.
+func (s *DB) LookupSearchResult(searchID, resultID string) (SearchResultRecord, error) {
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM searches WHERE search_id = ?`, searchID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SearchResultRecord{}, ErrSearchNotFound
+	}
+	if err != nil {
+		return SearchResultRecord{}, fmt.Errorf("storage: cannot look up search: %w", err)
+	}
+
+	var rec SearchResultRecord
+	err = s.db.QueryRow(
+		`SELECT search_id, result_id, path, document_id, revision FROM search_results WHERE search_id = ? AND result_id = ?`,
+		searchID, resultID,
+	).Scan(&rec.SearchID, &rec.ResultID, &rec.Path, &rec.DocumentID, &rec.Revision)
+	if err == nil {
+		return rec, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return SearchResultRecord{}, fmt.Errorf("storage: cannot look up search result: %w", err)
+	}
+
+	// Distinguish a result from another search (mismatch) from an entirely
+	// unknown result ID.
+	var other string
+	err = s.db.QueryRow(`SELECT search_id FROM search_results WHERE result_id = ? LIMIT 1`, resultID).Scan(&other)
+	if err == nil {
+		return SearchResultRecord{}, ErrResultMismatch
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return SearchResultRecord{}, ErrResultNotFound
+	}
+	return SearchResultRecord{}, fmt.Errorf("storage: cannot look up search result: %w", err)
+}
+
+// InsertFeedback appends one immutable feedback event and returns it with its
+// assigned ID and creation time.
+func (s *DB) InsertFeedback(rec FeedbackRecord) (FeedbackRecord, error) {
+	createdAt := rec.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	res, err := s.db.Exec(
+		`INSERT INTO feedback (search_id, result_id, path, document_id, content_hash, rating, reason, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.SearchID, rec.ResultID, rec.Path, rec.DocumentID, rec.ContentHash, rec.Rating, rec.Reason, createdAt.UTC().UnixNano(),
+	)
+	if err != nil {
+		return FeedbackRecord{}, fmt.Errorf("storage: cannot insert feedback: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return FeedbackRecord{}, fmt.Errorf("storage: cannot read feedback ID: %w", err)
+	}
+	rec.ID = id
+	rec.CreatedAt = createdAt.UTC()
+	return rec, nil
+}
+
+const feedbackColumns = `id, search_id, result_id, path, document_id, content_hash, rating, reason, created_at`
+
+// FeedbackForDocument returns all feedback events for a vault-relative path
+// in chronological order.
+func (s *DB) FeedbackForDocument(path string) ([]FeedbackRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT `+feedbackColumns+` FROM feedback WHERE path = ? ORDER BY created_at ASC, id ASC`, path)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot read feedback: %w", err)
+	}
+	defer rows.Close()
+	return scanFeedback(rows)
+}
+
+// FeedbackForSearchResult returns all feedback events for one result of one
+// search invocation in chronological order.
+func (s *DB) FeedbackForSearchResult(searchID, resultID string) ([]FeedbackRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT `+feedbackColumns+` FROM feedback WHERE search_id = ? AND result_id = ? ORDER BY created_at ASC, id ASC`,
+		searchID, resultID)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot read feedback: %w", err)
+	}
+	defer rows.Close()
+	return scanFeedback(rows)
+}
+
+func scanFeedback(rows *sql.Rows) ([]FeedbackRecord, error) {
+	out := []FeedbackRecord{}
+	for rows.Next() {
+		var rec FeedbackRecord
+		var created int64
+		if err := rows.Scan(&rec.ID, &rec.SearchID, &rec.ResultID, &rec.Path, &rec.DocumentID, &rec.ContentHash, &rec.Rating, &rec.Reason, &created); err != nil {
+			return nil, fmt.Errorf("storage: cannot read feedback: %w", err)
+		}
+		rec.CreatedAt = time.Unix(0, created).UTC()
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: cannot read feedback: %w", err)
+	}
+	return out, nil
+}
+
+// RatingCountsForDocument returns the number of feedback events per rating
+// value for a path, across all content revisions.
+func (s *DB) RatingCountsForDocument(path string) ([]RatingCount, error) {
+	return s.ratingCounts(
+		`SELECT rating, COUNT(*) FROM feedback WHERE path = ? GROUP BY rating`, path)
+}
+
+// RatingCountsForRevision returns the number of feedback events per rating
+// value for one exact content revision of a path.
+func (s *DB) RatingCountsForRevision(path, contentHash string) ([]RatingCount, error) {
+	return s.ratingCounts(
+		`SELECT rating, COUNT(*) FROM feedback WHERE path = ? AND content_hash = ? GROUP BY rating`,
+		path, contentHash)
+}
+
+// RatingCountsForAllRevisions returns the counts per path, content hash and
+// rating. It is used to build the search weighting in one query.
+func (s *DB) RatingCountsForAllRevisions() ([]RatingCount, error) {
+	rows, err := s.db.Query(
+		`SELECT path, content_hash, rating, COUNT(*) FROM feedback GROUP BY path, content_hash, rating`)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+	}
+	defer rows.Close()
+	out := []RatingCount{}
+	for rows.Next() {
+		var c RatingCount
+		if err := rows.Scan(&c.Path, &c.ContentHash, &c.Rating, &c.Count); err != nil {
+			return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+	}
+	return out, nil
+}
+
+func (s *DB) ratingCounts(query string, args ...any) ([]RatingCount, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+	}
+	defer rows.Close()
+	out := []RatingCount{}
+	for rows.Next() {
+		var c RatingCount
+		if err := rows.Scan(&c.Rating, &c.Count); err != nil {
+			return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: cannot read rating counts: %w", err)
+	}
+	return out, nil
+}

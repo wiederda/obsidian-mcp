@@ -1,0 +1,27 @@
+# Build artifacts
+/obsidian-mcp
+/obsidian-mcp.exe
+*.exe
+*.out
+*.test
+
+# Logs
+*.log
+
+# Local configuration (machine specific paths)
+/config/config.json
+
+# Local data (SQLite database, later)
+/data/*
+!/data/.gitkeep
+
+# Vendor / dependencies (none needed yet)
+vendor/
+
+# OS files
+.DS_Store
+Thumbs.db
+README.md
+/docs/
+/Aufträge/
+/build/

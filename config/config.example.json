@@ -1,0 +1,12 @@
+{
+  "vault": {
+    "path": "C:/2Brain/MyNote"
+  },
+  "storage": {
+    "path": "../data/feedback.db"
+  },
+  "server": {
+    "address": "127.0.0.1",
+    "port": 49190
+  }
+}
