@@ -40,8 +40,8 @@ func TestInitializeAnnouncesServerAndTools(t *testing.T) {
 	if init.Capabilities == nil || init.Capabilities.Tools == nil {
 		t.Fatalf("tools capability is not advertised: %+v", init.Capabilities)
 	}
-	if init.Capabilities.Resources != nil {
-		t.Errorf("resources capability must not be advertised in this order: %+v", init.Capabilities.Resources)
+	if init.Capabilities.Resources == nil || !init.Capabilities.Resources.Subscribe {
+		t.Fatalf("resources capability with subscribe is not advertised: %+v", init.Capabilities.Resources)
 	}
 	if init.Capabilities.Prompts != nil {
 		t.Errorf("prompts capability must not be advertised in this order: %+v", init.Capabilities.Prompts)
@@ -61,7 +61,7 @@ func TestToolListContainsSchemasAndAnnotations(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 
-	readOnlyTools := []string{"vault_list", "vault_tree", "vault_read", "vault_search"}
+	readOnlyTools := []string{"vault_list", "vault_tree", "vault_read", "vault_search", "vault_status"}
 	modifyingTools := []string{"vault_create", "vault_update", "vault_append", "vault_move", "vault_delete"}
 	feedbackTools := []string{"vault_feedback"}
 
@@ -89,6 +89,7 @@ func TestToolListContainsSchemasAndAnnotations(t *testing.T) {
 		"vault_delete":   {"path"},
 		"vault_search":   {"query"},
 		"vault_feedback": {"search_id", "result_id", "rating"},
+		"vault_status":   {},
 	}
 	searchParams := []string{
 		"query", "mode", "folder", "limit", "match_types",

@@ -88,6 +88,7 @@ func (t *tools) search(_ context.Context, _ *sdk.CallToolRequest, in searchInput
 		weights, werr := t.feedback.SearchWeights()
 		if werr != nil {
 			t.logger.Warn("feedback weights unavailable; searching without feedback", "error", werr)
+			t.recordStorageFailure(werr)
 		} else {
 			opts.RelevanceAdjustment = weights.Bonus
 		}
@@ -121,6 +122,7 @@ func (t *tools) search(_ context.Context, _ *sdk.CallToolRequest, in searchInput
 	if t.feedback != nil {
 		if rerr := t.feedback.RecordSearch(resp); rerr != nil {
 			t.logger.Warn("cannot record search for feedback", "error", rerr)
+			t.recordStorageFailure(rerr)
 		}
 	}
 	return nil, resp, nil

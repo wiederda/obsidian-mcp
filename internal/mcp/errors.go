@@ -33,6 +33,11 @@ const (
 	codeOperationFailed = "operation_failed"
 	codeInternal        = "internal_error"
 
+	// codeVaultUnavailable marks operations that could not be executed
+	// because the configured vault itself is currently unavailable. It is
+	// deliberately distinct from not_found and other file errors.
+	codeVaultUnavailable = "VAULT_UNAVAILABLE"
+
 	// Feedback-specific codes.
 	codeInvalidFeedback = "invalid_feedback"
 	codeUnknownSearch   = "unknown_search"
@@ -43,6 +48,10 @@ const (
 	codeFeedbackStorage = "storage_error"
 )
 
+// vaultUnavailableMessage is the stable message for vault unavailability. It
+// intentionally contains no absolute paths or raw operating system error text.
+const vaultUnavailableMessage = "The configured vault is currently unavailable."
+
 // toolError is the JSON document returned as the text content of a failed
 // tool result (CallToolResult.IsError is true):
 //
@@ -51,8 +60,9 @@ const (
 // Messages only mention vault-relative paths and never contain absolute paths
 // or raw operating system errors.
 type toolError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable,omitempty"`
 }
 
 type toolErrorEnvelope struct {
@@ -61,7 +71,11 @@ type toolErrorEnvelope struct {
 
 // errorResult builds an MCP tool error result with a structured payload.
 func errorResult(code, message string) *sdk.CallToolResult {
-	payload, err := json.Marshal(toolErrorEnvelope{Error: toolError{Code: code, Message: message}})
+	return errorResultWithRetry(code, message, false)
+}
+
+func errorResultWithRetry(code, message string, retryable bool) *sdk.CallToolResult {
+	payload, err := json.Marshal(toolErrorEnvelope{Error: toolError{Code: code, Message: message, Retryable: retryable}})
 	if err != nil {
 		payload = []byte(`{"error":{"code":"internal_error","message":"internal server error"}}`)
 	}
@@ -73,8 +87,9 @@ func errorResult(code, message string) *sdk.CallToolResult {
 
 // errorClass describes how a vault error is reported to the client.
 type errorClass struct {
-	code   string
-	reason string
+	code      string
+	reason    string
+	retryable bool
 }
 
 // classifyVaultError maps the sentinel errors of internal/filesystem (and the
@@ -83,36 +98,38 @@ type errorClass struct {
 // operating system errors can contain absolute paths.
 func classifyVaultError(err error) errorClass {
 	switch {
+	case errors.Is(err, filesystem.ErrUnavailable):
+		return errorClass{codeVaultUnavailable, vaultUnavailableMessage, true}
 	case errors.Is(err, filesystem.ErrInvalidPath):
-		return errorClass{codeInvalidPath, "invalid path"}
+		return errorClass{codeInvalidPath, "invalid path", false}
 	case errors.Is(err, filesystem.ErrOutsideVault),
 		errors.Is(err, filesystem.ErrSymlink),
 		errors.Is(err, filesystem.ErrBrokenLink):
-		return errorClass{codeInvalidPath, "path is not allowed"}
+		return errorClass{codeInvalidPath, "path is not allowed", false}
 	case errors.Is(err, filesystem.ErrNotFound), errors.Is(err, fs.ErrNotExist):
-		return errorClass{codeNotFound, "not found"}
+		return errorClass{codeNotFound, "not found", false}
 	case errors.Is(err, fs.ErrPermission):
-		return errorClass{codeAccessDenied, "access denied"}
+		return errorClass{codeAccessDenied, "access denied", false}
 	case errors.Is(err, filesystem.ErrAlreadyExists):
-		return errorClass{codeAlreadyExists, "already exists"}
+		return errorClass{codeAlreadyExists, "already exists", false}
 	case errors.Is(err, filesystem.ErrConflict):
-		return errorClass{codeConflict, "file was modified concurrently since it was read; read it again and retry"}
+		return errorClass{codeConflict, "file was modified concurrently since it was read; read it again and retry", true}
 	case errors.Is(err, filesystem.ErrIsDirectory):
-		return errorClass{codeIsDirectory, "is a directory"}
+		return errorClass{codeIsDirectory, "is a directory", false}
 	case errors.Is(err, filesystem.ErrNotDirectory):
-		return errorClass{codeNotDirectory, "not a directory"}
+		return errorClass{codeNotDirectory, "not a directory", false}
 	case errors.Is(err, filesystem.ErrNotRegularFile):
-		return errorClass{codeNotRegularFile, "not a regular file"}
+		return errorClass{codeNotRegularFile, "not a regular file", false}
 	case errors.Is(err, filesystem.ErrBinaryFile):
-		return errorClass{codeBinaryFile, "binary file is not supported"}
+		return errorClass{codeBinaryFile, "binary file is not supported", false}
 	case errors.Is(err, filesystem.ErrNotText):
-		return errorClass{codeNotText, "file is not valid UTF-8 text"}
+		return errorClass{codeNotText, "file is not valid UTF-8 text", false}
 	case errors.Is(err, filesystem.ErrTooLarge):
-		return errorClass{codeTooLarge, "file too large"}
+		return errorClass{codeTooLarge, "file too large", false}
 	case errors.Is(err, filesystem.ErrTooManyEntries):
-		return errorClass{codeTooManyEntries, "too many entries"}
+		return errorClass{codeTooManyEntries, "too many entries", false}
 	default:
-		return errorClass{codeOperationFailed, "file operation failed"}
+		return errorClass{codeOperationFailed, "file operation failed", false}
 	}
 }
 
@@ -121,6 +138,10 @@ func classifyVaultError(err error) errorClass {
 // vault-relative paths.
 func (t *tools) vaultError(op string, targets []string, err error) *sdk.CallToolResult {
 	ec := classifyVaultError(err)
+	if ec.code == codeVaultUnavailable {
+		t.logger.Warn("vault unavailable; tool not executed", "tool", op, "targets", targets, "error", err)
+		return errorResultWithRetry(ec.code, ec.reason, true)
+	}
 	message := ec.reason
 	if target := formatTargets(targets); target != "" {
 		message += ": " + target
@@ -130,7 +151,7 @@ func (t *tools) vaultError(op string, targets []string, err error) *sdk.CallTool
 	} else {
 		t.logger.Debug("tool rejected", "tool", op, "code", ec.code, "targets", targets, "error", err)
 	}
-	return errorResult(ec.code, message)
+	return errorResultWithRetry(ec.code, message, ec.retryable)
 }
 
 func formatTargets(targets []string) string {

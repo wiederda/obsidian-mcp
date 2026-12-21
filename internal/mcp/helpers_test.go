@@ -31,6 +31,13 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithMonitor(t, 0)
+}
+
+// newFixtureWithMonitor creates a fixture whose availability monitor runs at
+// the given interval (0 uses the production default).
+func newFixtureWithMonitor(t *testing.T, interval time.Duration) *fixture {
+	t.Helper()
 	root := t.TempDir()
 	vault, err := filesystem.Open(root)
 	if err != nil {
@@ -42,9 +49,13 @@ func newFixture(t *testing.T) *fixture {
 	}
 	fb := feedback.New(store)
 
-	server := NewServer(vault, Options{Feedback: fb})
-	serverTransport, clientTransport := sdk.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(context.Background())
+	server := NewServer(vault, Options{
+		Feedback:        fb,
+		Context:         ctx,
+		MonitorInterval: interval,
+	})
+	serverTransport, clientTransport := sdk.NewInMemoryTransports()
 	done := make(chan error, 1)
 	go func() { done <- server.Run(ctx, serverTransport) }()
 

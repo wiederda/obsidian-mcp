@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -26,10 +28,28 @@ func (v *Vault) List(rel string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	dirents, err := os.ReadDir(dir)
+	root, err := v.openRoot()
 	if err != nil {
-		return nil, fmt.Errorf("cannot list %q: %w", displayPath(t.rel), err)
+		return nil, err
 	}
+	defer root.Close()
+	dirRel, err := v.relUnderRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.Open(dirRel)
+	if err != nil {
+		return nil, fmt.Errorf("cannot list %q: %w", displayPath(t.rel), wrapRootError(err))
+	}
+	dirents, err := f.ReadDir(-1)
+	closeErr := f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("cannot list %q: %w", displayPath(t.rel), wrapRootError(err))
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("cannot list %q: %w", displayPath(t.rel), closeErr)
+	}
+	sort.Slice(dirents, func(i, j int) bool { return dirents[i].Name() < dirents[j].Name() })
 	entries := make([]Entry, 0, len(dirents))
 	for _, de := range dirents {
 		childRel := joinRel(t.rel, de.Name())
@@ -47,6 +67,12 @@ func (v *Vault) List(rel string) ([]Entry, error) {
 // links are listed but never descended into, so a link can neither cause a
 // cycle nor lead outside the vault.
 func (v *Vault) Tree(rel string, opts TreeOptions) ([]Entry, error) {
+	if opts.MaxDepth > MaxTreeDepth {
+		return nil, fmt.Errorf("%w: MaxDepth %d exceeds %d", ErrInvalidOption, opts.MaxDepth, MaxTreeDepth)
+	}
+	if opts.MaxEntries > MaxTreeEntriesLimit {
+		return nil, fmt.Errorf("%w: MaxEntries %d exceeds %d", ErrInvalidOption, opts.MaxEntries, MaxTreeEntriesLimit)
+	}
 	t, err := v.resolve(rel)
 	if err != nil {
 		return nil, err
@@ -65,32 +91,47 @@ func (v *Vault) Tree(rel string, opts TreeOptions) ([]Entry, error) {
 		maxEntries = DefaultTreeMaxEntries
 	}
 
+	rootPath := v.rootPath()
+	root, err := v.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	baseRel, err := v.relUnderRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	baseFS := filepath.ToSlash(baseRel)
+	basePath := filepath.Clean(baseFS)
+
 	var entries []Entry
-	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), basePath, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return fmt.Errorf("cannot read %q: %w", v.relPath(p), walkErr)
+			return fmt.Errorf("cannot read %q: %w", v.relPath(filepath.Join(rootPath, filepath.FromSlash(p))), wrapRootError(walkErr))
 		}
-		if p == dir {
+		if p == basePath {
 			return nil
 		}
-		fromStart, err := filepath.Rel(dir, p)
-		if err != nil {
-			return fmt.Errorf("cannot resolve %q: %w", v.relPath(p), err)
-		}
-		depth := strings.Count(filepath.ToSlash(fromStart), "/") + 1
+		relFromStart := strings.TrimPrefix(p, basePath+"/")
+		depth := strings.Count(relFromStart, "/") + 1
 		if depth > maxDepth {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
+		childRel := filepath.ToSlash(p)
+		childAbs := filepath.Join(rootPath, filepath.FromSlash(p))
 		info, err := d.Info()
 		if err != nil {
-			return fmt.Errorf("cannot inspect %q: %w", v.relPath(p), err)
+			return fmt.Errorf("cannot inspect %q: %w", childRel, err)
 		}
-		entries = append(entries, v.entryFor(v.relPath(p), p, info, depth))
+		entries = append(entries, v.entryFor(childRel, childAbs, info, depth))
 		if len(entries) > maxEntries {
 			return fmt.Errorf("%w: more than %d entries below %q", ErrTooManyEntries, maxEntries, displayPath(t.rel))
+		}
+		if d.IsDir() && depth >= maxDepth {
+			return fs.SkipDir
 		}
 		return nil
 	})
@@ -104,6 +145,17 @@ func (v *Vault) Tree(rel string, opts TreeOptions) ([]Entry, error) {
 // Binary files, files that are not valid UTF-8 and files larger than the
 // limit are rejected instead of being loaded.
 func (v *Vault) Read(rel string, opts ReadOptions) (ReadResult, error) {
+	limit := opts.MaxBytes
+	if limit < 0 {
+		return ReadResult{}, fmt.Errorf("%w: MaxBytes must not be negative", ErrInvalidOption)
+	}
+	if limit > MaxReadBytesLimit {
+		return ReadResult{}, fmt.Errorf("%w: MaxBytes %d exceeds %d", ErrInvalidOption, limit, MaxReadBytesLimit)
+	}
+	if limit == 0 {
+		limit = DefaultMaxReadBytes
+	}
+
 	t, err := v.resolve(rel)
 	if err != nil {
 		return ReadResult{}, err
@@ -112,25 +164,39 @@ func (v *Vault) Read(rel string, opts ReadOptions) (ReadResult, error) {
 	if err != nil {
 		return ReadResult{}, err
 	}
-	info, err := os.Stat(path)
+	root, err := v.openRoot()
+	if err != nil {
+		return ReadResult{}, err
+	}
+	defer root.Close()
+	anchored, err := v.relUnderRoot(path)
+	if err != nil {
+		return ReadResult{}, err
+	}
+
+	f, err := root.Open(anchored)
+	if err != nil {
+		return ReadResult{}, fmt.Errorf("cannot open %q: %w", displayPath(t.rel), wrapRootError(err))
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return ReadResult{}, fmt.Errorf("cannot inspect %q: %w", displayPath(t.rel), err)
 	}
 	if err := requireRegular(info); err != nil {
 		return ReadResult{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
 	}
-
-	limit := opts.MaxBytes
-	if limit <= 0 {
-		limit = DefaultMaxReadBytes
-	}
 	if info.Size() > limit {
 		return ReadResult{}, fmt.Errorf("%w: %s has %d bytes, the limit is %d",
 			ErrTooLarge, displayPath(t.rel), info.Size(), limit)
 	}
-	data, err := os.ReadFile(path)
+	data, err := readAllLimit(f, limit)
 	if err != nil {
-		return ReadResult{}, fmt.Errorf("cannot read %q: %w", displayPath(t.rel), err)
+		if errors.Is(err, ErrTooLarge) {
+			return ReadResult{}, fmt.Errorf("%w: %s exceeds the limit of %d bytes",
+				ErrTooLarge, displayPath(t.rel), limit)
+		}
+		return ReadResult{}, fmt.Errorf("cannot read %q: %w", displayPath(t.rel), wrapRootError(err))
 	}
 	if err := checkText(data); err != nil {
 		return ReadResult{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
@@ -164,6 +230,16 @@ func (v *Vault) Create(rel string, content []byte, opts CreateOptions) (Entry, e
 		return Entry{}, fmt.Errorf("%w: %s is a symbolic link", ErrSymlink, displayPath(t.rel))
 	}
 
+	root, err := v.openRoot()
+	if err != nil {
+		return Entry{}, err
+	}
+	defer root.Close()
+	targetRel, err := v.relUnderRoot(t.linkPath)
+	if err != nil {
+		return Entry{}, err
+	}
+
 	if t.exists {
 		if err := requireRegular(t.info); err != nil {
 			return Entry{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
@@ -174,44 +250,55 @@ func (v *Vault) Create(rel string, content []byte, opts CreateOptions) (Entry, e
 		if err := requireWritable(t.info, t.rel); err != nil {
 			return Entry{}, err
 		}
-		if err := writeFileAtomic(t.linkPath, content, t.info.Mode().Perm()); err != nil {
-			return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
+		if err := writeFileAtomicAnchored(root, targetRel, content, t.info.Mode().Perm()); err != nil {
+			return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
 		}
 		return v.statEntry(t.rel)
 	}
 
-	parent := filepath.Dir(t.linkPath)
-	if info, err := os.Stat(parent); err != nil || !info.IsDir() {
-		if !opts.CreateParents {
-			return Entry{}, fmt.Errorf("%w: parent directory of %s does not exist", ErrNotFound, displayPath(t.rel))
+	parentRel := filepath.Dir(targetRel)
+	if parentRel == "." && targetRel != "." {
+		parentRel = "."
+	}
+	parentInfo, parentErr := root.Stat(parentRel)
+	needParents := parentErr != nil || !parentInfo.IsDir()
+	if needParents {
+		switch {
+		case parentErr == nil:
+			if !opts.CreateParents {
+				return Entry{}, fmt.Errorf("%w: parent directory of %s does not exist or is not a directory", ErrNotFound, displayPath(t.rel))
+			}
+		case errors.Is(parentErr, fs.ErrNotExist):
+			if !opts.CreateParents {
+				return Entry{}, fmt.Errorf("%w: parent directory of %s does not exist", ErrNotFound, displayPath(t.rel))
+			}
+		default:
+			return Entry{}, fmt.Errorf("cannot inspect parent directory for %q: %w", displayPath(t.rel), wrapRootError(parentErr))
 		}
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			return Entry{}, fmt.Errorf("cannot create parent directory for %q: %w", displayPath(t.rel), err)
-		}
-		if !isWithin(v.realRoot, parent) {
-			return Entry{}, fmt.Errorf("%w: %s", ErrOutsideVault, displayPath(t.rel))
+		if err := root.MkdirAll(parentRel, 0o755); err != nil {
+			return Entry{}, fmt.Errorf("cannot create parent directory for %q: %w", displayPath(t.rel), wrapRootError(err))
 		}
 	}
 
-	f, err := os.OpenFile(t.linkPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := root.OpenFile(targetRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return Entry{}, fmt.Errorf("%w: %s", ErrAlreadyExists, displayPath(t.rel))
 		}
-		return Entry{}, fmt.Errorf("cannot create %q: %w", displayPath(t.rel), err)
+		return Entry{}, fmt.Errorf("cannot create %q: %w", displayPath(t.rel), wrapRootError(err))
 	}
 	if _, err := f.Write(content); err != nil {
 		f.Close()
-		os.Remove(t.linkPath)
+		_ = root.Remove(targetRel)
 		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		os.Remove(t.linkPath)
+		_ = root.Remove(targetRel)
 		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(t.linkPath)
+		_ = root.Remove(targetRel)
 		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
 	}
 	return v.statEntry(t.rel)
@@ -236,26 +323,27 @@ func (v *Vault) Update(rel string, content []byte, opts UpdateOptions) (Entry, e
 	if err != nil {
 		return Entry{}, err
 	}
-	info, err := os.Stat(path)
+	root, err := v.openRoot()
 	if err != nil {
-		return Entry{}, fmt.Errorf("cannot inspect %q: %w", displayPath(t.rel), err)
+		return Entry{}, err
 	}
-	if err := requireRegular(info); err != nil {
+	defer root.Close()
+	anchored, err := v.relUnderRoot(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	current, info, err := readTextFileAnchored(root, anchored, DefaultMaxReadBytes)
+	if err != nil {
 		return Entry{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
 	}
 	if err := requireWritable(info, t.rel); err != nil {
 		return Entry{}, err
 	}
-
-	current, err := readTextFile(path, info, DefaultMaxReadBytes)
-	if err != nil {
-		return Entry{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
-	}
 	if opts.ExpectRevision != "" && revisionOf(current) != opts.ExpectRevision {
 		return Entry{}, fmt.Errorf("%w: %s", ErrConflict, displayPath(t.rel))
 	}
-	if err := writeFileAtomic(path, content, info.Mode().Perm()); err != nil {
-		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
+	if err := writeFileAtomicAnchored(root, anchored, content, info.Mode().Perm()); err != nil {
+		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
 	}
 	return v.statEntry(t.rel)
 }
@@ -278,20 +366,21 @@ func (v *Vault) Append(rel string, content []byte, opts AppendOptions) (Entry, e
 	if err != nil {
 		return Entry{}, err
 	}
-	info, err := os.Stat(path)
+	root, err := v.openRoot()
 	if err != nil {
-		return Entry{}, fmt.Errorf("cannot inspect %q: %w", displayPath(t.rel), err)
+		return Entry{}, err
 	}
-	if err := requireRegular(info); err != nil {
+	defer root.Close()
+	anchored, err := v.relUnderRoot(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	current, info, err := readTextFileAnchored(root, anchored, DefaultMaxReadBytes)
+	if err != nil {
 		return Entry{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
 	}
 	if err := requireWritable(info, t.rel); err != nil {
 		return Entry{}, err
-	}
-
-	current, err := readTextFile(path, info, DefaultMaxReadBytes)
-	if err != nil {
-		return Entry{}, fmt.Errorf("%s: %w", displayPath(t.rel), err)
 	}
 	if opts.ExpectRevision != "" && revisionOf(current) != opts.ExpectRevision {
 		return Entry{}, fmt.Errorf("%w: %s", ErrConflict, displayPath(t.rel))
@@ -304,8 +393,8 @@ func (v *Vault) Append(rel string, content []byte, opts AppendOptions) (Entry, e
 	}
 	merged = append(merged, content...)
 
-	if err := writeFileAtomic(path, merged, info.Mode().Perm()); err != nil {
-		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), err)
+	if err := writeFileAtomicAnchored(root, anchored, merged, info.Mode().Perm()); err != nil {
+		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
 	}
 	return v.statEntry(t.rel)
 }
@@ -359,12 +448,29 @@ func (v *Vault) Move(from, to string, opts MoveOptions) (Entry, error) {
 		}
 	}
 
-	if info, err := os.Stat(filepath.Dir(dst.linkPath)); err != nil || !info.IsDir() {
+	root, err := v.openRoot()
+	if err != nil {
+		return Entry{}, err
+	}
+	defer root.Close()
+	srcRel, err := v.relUnderRoot(src.linkPath)
+	if err != nil {
+		return Entry{}, err
+	}
+	dstRel, err := v.relUnderRoot(dst.linkPath)
+	if err != nil {
+		return Entry{}, err
+	}
+	parentInfo, err := root.Stat(filepath.Dir(dstRel))
+	if err != nil || !parentInfo.IsDir() {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return Entry{}, fmt.Errorf("cannot inspect destination directory for %q: %w", displayPath(dst.rel), wrapRootError(err))
+		}
 		return Entry{}, fmt.Errorf("%w: destination directory of %q does not exist", ErrNotFound, displayPath(dst.rel))
 	}
 
-	if err := os.Rename(src.linkPath, dst.linkPath); err != nil {
-		return Entry{}, fmt.Errorf("cannot move %q to %q: %w", displayPath(src.rel), displayPath(dst.rel), err)
+	if err := root.Rename(srcRel, dstRel); err != nil {
+		return Entry{}, fmt.Errorf("cannot move %q to %q: %w", displayPath(src.rel), displayPath(dst.rel), wrapRootError(err))
 	}
 	return v.statEntry(dst.rel)
 }
@@ -386,18 +492,27 @@ func (v *Vault) Delete(rel string, opts DeleteOptions) error {
 	if !t.exists {
 		return fmt.Errorf("%w: %s", ErrNotFound, displayPath(t.rel))
 	}
+	root, err := v.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	anchored, err := v.relUnderRoot(t.linkPath)
+	if err != nil {
+		return err
+	}
 
 	if t.info.IsDir() && !t.isSymlink {
 		if !opts.Recursive {
 			return fmt.Errorf("%w: %s (Recursive is required for directories)", ErrIsDirectory, displayPath(t.rel))
 		}
-		if err := os.RemoveAll(t.linkPath); err != nil {
-			return fmt.Errorf("cannot delete %q: %w", displayPath(t.rel), err)
+		if err := root.RemoveAll(anchored); err != nil {
+			return fmt.Errorf("cannot delete %q: %w", displayPath(t.rel), wrapRootError(err))
 		}
 		return nil
 	}
-	if err := os.Remove(t.linkPath); err != nil {
-		return fmt.Errorf("cannot delete %q: %w", displayPath(t.rel), err)
+	if err := root.Remove(anchored); err != nil {
+		return fmt.Errorf("cannot delete %q: %w", displayPath(t.rel), wrapRootError(err))
 	}
 	return nil
 }
@@ -469,7 +584,7 @@ func (v *Vault) statEntry(rel string) (Entry, error) {
 }
 
 func (v *Vault) relPath(abs string) string {
-	rel, err := filepath.Rel(v.realRoot, abs)
+	rel, err := filepath.Rel(v.rootPath(), abs)
 	if err != nil {
 		return abs
 	}
@@ -514,63 +629,115 @@ func checkText(data []byte) error {
 	return nil
 }
 
-func readTextFile(path string, info fs.FileInfo, limit int64) ([]byte, error) {
-	if info.Size() > limit {
-		return nil, fmt.Errorf("%w: %d bytes, the limit is %d", ErrTooLarge, info.Size(), limit)
-	}
-	data, err := os.ReadFile(path)
+func readTextFileAnchored(root *os.Root, rel string, limit int64) ([]byte, fs.FileInfo, error) {
+	f, err := root.Open(rel)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read file: %w", err)
+		return nil, nil, wrapRootError(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot inspect file: %w", err)
+	}
+	if err := requireRegular(info); err != nil {
+		return nil, nil, err
+	}
+	if info.Size() > limit {
+		return nil, nil, fmt.Errorf("%w: %d bytes, the limit is %d", ErrTooLarge, info.Size(), limit)
+	}
+	data, err := readAllLimit(f, limit)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := checkText(data); err != nil {
+		return nil, nil, err
+	}
+	return data, info, nil
+}
+
+// readAllLimit reads r but never more than limit+1 bytes so a file growing
+// after the size check cannot cause unbounded memory consumption.
+func readAllLimit(r io.Reader, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("%w: negative limit", ErrInvalidOption)
+	}
+	if limit == int64(^uint64(0)>>1) {
+		return io.ReadAll(r)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
 		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: exceeds limit %d", ErrTooLarge, limit)
 	}
 	return data, nil
 }
 
-// writeFileAtomic writes data to a temporary file in the target directory,
-// flushes it and renames it over the target.
-func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".obsidian-mcp-*.tmp")
-	if err != nil {
-		return err
+// writeFileAtomicAnchored writes data to a temporary file below root, syncs
+// it and renames it over the target. Every path is opened relative to the
+// vault root handle, so a concurrently swapped symlink cannot redirect the
+// operation outside the vault.
+func writeFileAtomicAnchored(root *os.Root, targetRel string, data []byte, perm fs.FileMode) error {
+	dirRel := filepath.Dir(targetRel)
+	var lastErr error
+	for attempt := 0; attempt < 16; attempt++ {
+		name, err := tempFileName()
+		if err != nil {
+			return err
+		}
+		tmpRel := filepath.Join(dirRel, name)
+		f, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				lastErr = err
+				continue
+			}
+			return wrapRootError(err)
+		}
+		cleanup := func() {
+			_ = f.Close()
+			_ = root.Remove(tmpRel)
+		}
+		if _, err := f.Write(data); err != nil {
+			cleanup()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			cleanup()
+			return err
+		}
+		if err := f.Chmod(perm); err != nil {
+			cleanup()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			_ = root.Remove(tmpRel)
+			return err
+		}
+		if err := root.Rename(tmpRel, targetRel); err != nil {
+			_ = root.Remove(tmpRel)
+			return wrapRootError(err)
+		}
+		return nil
 	}
-	tmpName := tmp.Name()
-
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
+	if lastErr != nil {
+		return lastErr
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return errors.New("cannot allocate a unique temporary file name")
 }
 
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("cannot open file: %w", err)
+func tempFileName() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("cannot generate temporary file name: %w", err)
 	}
-	defer f.Close()
+	return ".obsidian-mcp-" + hex.EncodeToString(b[:]) + ".tmp", nil
+}
 
+func hashReader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", fmt.Errorf("cannot read file: %w", err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

@@ -12,6 +12,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite" // pure Go SQLite driver (no CGO)
 )
@@ -28,7 +30,19 @@ import (
 const BusyTimeoutMs = 5000
 
 // SchemaVersion is the newest schema version known to this binary.
-const SchemaVersion = 2
+const SchemaVersion = 3
+
+// Search history retention defaults. Recording a search prunes old search
+// records that are not referenced by feedback, so a long-running server does
+// not grow SQLite without bound. Feedback events and their search references
+// are never deleted by retention.
+const (
+	DefaultSearchRetention   = 30 * 24 * time.Hour
+	DefaultSearchHistoryKeep = 5000
+	// MaxStoredQueryBytes bounds the query text persisted with a search. The
+	// query is metadata; complete Markdown content is never stored.
+	MaxStoredQueryBytes = 2048
+)
 
 // Sentinel errors for feedback lookups.
 var (
@@ -134,6 +148,10 @@ CREATE INDEX idx_feedback_path ON feedback(path);
 CREATE INDEX idx_feedback_path_hash ON feedback(path, content_hash);
 CREATE INDEX idx_feedback_search_result ON feedback(search_id, result_id);
 `,
+	// Migration 3 (version 3): retention index for search history.
+	`
+CREATE INDEX idx_searches_created_at ON searches(created_at, search_id);
+`,
 }
 
 // Open opens (creating it if necessary) the SQLite database at path, enables
@@ -187,8 +205,13 @@ func Open(path string) (*DB, error) {
 		}
 	}
 	// Reading the SQLite version forces SQLite to parse the database header,
-	// so a corrupt file is detected here instead of on the first query.
+	// so a corrupt file is detected here instead of on the first query. A
+	// quick structural check adds detection of truncated or damaged pages
+	// before any migration could touch the file.
 	if _, err := sqliteVersion(db); err != nil {
+		return fail(fmt.Errorf("storage: database %q is not usable: %w", path, err))
+	}
+	if err := quickCheck(db); err != nil {
 		return fail(fmt.Errorf("storage: database %q is not usable: %w", path, err))
 	}
 
@@ -205,6 +228,22 @@ func (s *DB) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// Ping verifies that the database connection is still usable. It is used by
+// the periodic availability monitor; it does not modify data.
+func (s *DB) Ping(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("storage: database is not open")
+	}
+	// A trivial query exercises the SQLite connection and statement execution
+	// (not only the Go connection pool), so a closed, locked or broken database
+	// is detected by the periodic availability monitor.
+	var one int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+		return fmt.Errorf("storage: database is not available: %w", err)
+	}
+	return nil
 }
 
 // Path returns the absolute path of the database file.
@@ -226,6 +265,31 @@ func sqliteVersion(db *sql.DB) (string, error) {
 		return "", err
 	}
 	return version, nil
+}
+
+func quickCheck(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA quick_check`)
+	if err != nil {
+		return fmt.Errorf("storage: quick integrity check failed: %w", err)
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return fmt.Errorf("storage: quick integrity check failed: %w", err)
+		}
+		if line != "ok" {
+			problems = append(problems, line)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: quick integrity check failed: %w", err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("storage: quick integrity check failed: %s", strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // SchemaVersion returns the schema version stored in the database.
@@ -311,7 +375,7 @@ func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error 
 
 	if _, err := tx.Exec(
 		`INSERT INTO searches (search_id, query, mode, folder, created_at) VALUES (?, ?, ?, ?, ?)`,
-		rec.SearchID, rec.Query, rec.Mode, rec.Folder, createdAt.UTC().UnixNano(),
+		rec.SearchID, truncateUTF8(rec.Query, MaxStoredQueryBytes), rec.Mode, rec.Folder, createdAt.UTC().UnixNano(),
 	); err != nil {
 		return fmt.Errorf("storage: cannot record search: %w", err)
 	}
@@ -329,14 +393,76 @@ func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: cannot record search: %w", err)
 	}
+	if _, err := s.PruneSearchHistory(DefaultSearchRetention, DefaultSearchHistoryKeep); err != nil {
+		return fmt.Errorf("storage: cannot prune search history: %w", err)
+	}
 	return nil
+}
+
+// truncateUTF8 returns at most max bytes of s without splitting a UTF-8
+// sequence.
+func truncateUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	for max > 0 && !utf8.RuneStart(s[max]) {
+		max--
+	}
+	return s[:max]
+}
+
+// PruneSearchHistory deletes search records older than retention unless they
+// are referenced by feedback, and additionally keeps at most the newest
+// `keep` unreferenced search records. A non-positive retention disables age
+// based pruning; a non-positive keep disables the count based limit. When
+// both are non-positive nothing is deleted. Search results cascade with their
+// search. Feedback events and the searches they reference are never removed.
+func (s *DB) PruneSearchHistory(retention time.Duration, keep int) (int64, error) {
+	if retention <= 0 && keep <= 0 {
+		return 0, nil
+	}
+	where := `NOT EXISTS (SELECT 1 FROM feedback f WHERE f.search_id = s.search_id)`
+	var args []any
+	if retention > 0 {
+		cutoff := time.Now().UTC().Add(-retention).UnixNano()
+		where += ` AND s.created_at < ?`
+		args = append(args, cutoff)
+	}
+	if keep > 0 {
+		where += ` AND s.search_id NOT IN (
+			SELECT search_id FROM searches ORDER BY created_at DESC, search_id DESC LIMIT ?
+		)`
+		args = append(args, keep)
+	}
+	res, err := s.db.Exec(
+		`DELETE FROM searches WHERE search_id IN (
+			SELECT s.search_id FROM searches s WHERE `+where+`
+		)`, args...)
+	if err != nil {
+		return 0, fmt.Errorf("storage: cannot prune search history: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("storage: cannot read pruned search count: %w", err)
+	}
+	return n, nil
 }
 
 // LookupSearchResult validates that searchID and resultID belong together and
 // returns the stored result identity.
+//
+// All lookups run in one read transaction so a concurrent prune cannot remove
+// the search between the existence check and the result lookup; the outcome
+// therefore matches one consistent database snapshot.
 func (s *DB) LookupSearchResult(searchID, resultID string) (SearchResultRecord, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return SearchResultRecord{}, fmt.Errorf("storage: cannot look up search result: %w", err)
+	}
+	defer tx.Rollback()
+
 	var one int
-	err := s.db.QueryRow(`SELECT 1 FROM searches WHERE search_id = ?`, searchID).Scan(&one)
+	err = tx.QueryRow(`SELECT 1 FROM searches WHERE search_id = ?`, searchID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SearchResultRecord{}, ErrSearchNotFound
 	}
@@ -345,7 +471,7 @@ func (s *DB) LookupSearchResult(searchID, resultID string) (SearchResultRecord, 
 	}
 
 	var rec SearchResultRecord
-	err = s.db.QueryRow(
+	err = tx.QueryRow(
 		`SELECT search_id, result_id, path, document_id, revision FROM search_results WHERE search_id = ? AND result_id = ?`,
 		searchID, resultID,
 	).Scan(&rec.SearchID, &rec.ResultID, &rec.Path, &rec.DocumentID, &rec.Revision)
@@ -359,7 +485,7 @@ func (s *DB) LookupSearchResult(searchID, resultID string) (SearchResultRecord, 
 	// Distinguish a result from another search (mismatch) from an entirely
 	// unknown result ID.
 	var other string
-	err = s.db.QueryRow(`SELECT search_id FROM search_results WHERE result_id = ? LIMIT 1`, resultID).Scan(&other)
+	err = tx.QueryRow(`SELECT search_id FROM search_results WHERE result_id = ? LIMIT 1`, resultID).Scan(&other)
 	if err == nil {
 		return SearchResultRecord{}, ErrResultMismatch
 	}

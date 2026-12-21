@@ -27,6 +27,13 @@ func TestHelperProcess(t *testing.T) {
 	if os.Getenv(helperEnv) != "1" {
 		return
 	}
+	// Tests of automatic availability recovery run the server with a short
+	// monitor interval so they do not have to wait for the production default.
+	if v := os.Getenv("OBSIDIAN_MCP_TEST_MONITOR_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			monitorInterval = d
+		}
+	}
 	code := run(context.Background(), []string{"stdio"}, os.Stdin, os.Stdout, os.Stderr)
 	os.Exit(code)
 }
@@ -121,8 +128,8 @@ func TestStdioSubprocessEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools.Tools) != 10 {
-		t.Errorf("tool count = %d, want 10", len(tools.Tools))
+	if len(tools.Tools) != 11 {
+		t.Errorf("tool count = %d, want 11", len(tools.Tools))
 	}
 
 	// Write through the tool, then verify the file in the configured vault.
@@ -387,14 +394,28 @@ func TestStdioRawStdoutCarriesOnlyProtocol(t *testing.T) {
 	}
 }
 
-// TestStdioSubprocessStartupErrors checks that configuration and vault errors
-// are reported on STDERR with a non-zero exit code and without protocol output
-// on STDOUT.
+// TestStdioSubprocessStartupErrors checks that configuration errors such as an
+// invalid vault path are reported on STDERR with a non-zero exit code and
+// without protocol output on STDOUT.
 func TestStdioSubprocessStartupErrors(t *testing.T) {
 	dir := t.TempDir()
+	for _, sub := range []string{"vault-file", "data"} {
+		abs := filepath.Join(dir, sub)
+		if sub == "vault-file" {
+			if err := os.WriteFile(abs, []byte("not a directory"), 0o644); err != nil {
+				t.Fatalf("write vault file: %v", err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			t.Fatalf("create %s: %v", sub, err)
+		}
+	}
 	configPath := filepath.Join(dir, "config.json")
-	// The vault directory does not exist.
-	if err := os.WriteFile(configPath, []byte(`{"vault":{"path":"./missing-vault"}}`), 0o644); err != nil {
+	// The configured vault path is a regular file, which is a configuration
+	// error (unlike a temporarily missing vault directory).
+	cfg := `{"vault":{"path":"./vault-file"},"storage":{"path":"./data/feedback.db"}}`
+	if err := os.WriteFile(configPath, []byte(cfg), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -404,7 +425,7 @@ func TestStdioSubprocessStartupErrors(t *testing.T) {
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
-		t.Fatal("stdio with missing vault succeeded, want non-zero exit")
+		t.Fatal("stdio with invalid vault path succeeded, want non-zero exit")
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != exitError {

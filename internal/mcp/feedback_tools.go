@@ -46,6 +46,11 @@ func (t *tools) recordFeedback(_ context.Context, _ *sdk.CallToolRequest, in fee
 		Reason:   in.Reason,
 	}, t.checkFeedbackRevision)
 	if err != nil {
+		t.recordStorageFailure(err)
+		if !t.storageStatus.snapshot().Available {
+			return errorResultWithRetry(codeFeedbackStorage, "feedback storage is not available", true),
+				feedbackOutput{}, nil
+		}
 		return t.feedbackError("vault_feedback", err), feedbackOutput{}, nil
 	}
 
@@ -57,6 +62,7 @@ func (t *tools) recordFeedback(_ context.Context, _ *sdk.CallToolRequest, in fee
 		score = sc.Value
 	} else {
 		t.logger.Warn("cannot compute feedback score", "tool", "vault_feedback", "error", serr)
+		t.recordStorageFailure(serr)
 	}
 
 	return nil, feedbackOutput{
@@ -95,6 +101,8 @@ func (t *tools) feedbackError(op string, err error) *sdk.CallToolResult {
 		return errorResult(codeInvalidFeedback, "invalid feedback: rating must be useful, not_useful or neutral")
 	case errors.Is(err, feedback.ErrReasonTooLong):
 		return errorResult(codeInvalidFeedback, "invalid feedback: reason exceeds the maximum length of 2000 characters")
+	case errors.Is(err, feedback.ErrInvalidReason):
+		return errorResult(codeInvalidFeedback, "invalid feedback: reason must be valid UTF-8 text without NUL characters")
 	case errors.Is(err, feedback.ErrUnknownSearch):
 		return errorResult(codeUnknownSearch, "unknown search_id: run vault_search first and use its search_id")
 	case errors.Is(err, feedback.ErrUnknownResult):
@@ -105,8 +113,10 @@ func (t *tools) feedbackError(op string, err error) *sdk.CallToolResult {
 		return errorResult(codeDocumentMissing, "document no longer exists; run vault_search again before rating")
 	case errors.Is(err, feedback.ErrDocumentChanged):
 		return errorResult(codeDocumentChanged, "document was modified since the search; run vault_search again before rating")
+	case errors.Is(err, filesystem.ErrUnavailable):
+		return errorResultWithRetry(codeVaultUnavailable, vaultUnavailableMessage, true)
 	case errors.Is(err, feedback.ErrUnavailable):
-		return errorResult(codeFeedbackStorage, "feedback storage is not available")
+		return errorResultWithRetry(codeFeedbackStorage, "feedback storage is not available", true)
 	default:
 		t.logger.Warn("tool failed", "tool", op, "code", codeFeedbackStorage, "error", err)
 		return errorResult(codeFeedbackStorage, "feedback could not be stored; no feedback was saved")

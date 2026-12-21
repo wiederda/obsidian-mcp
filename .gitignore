@@ -4,12 +4,25 @@
 *.exe
 *.out
 *.test
+/build/test/
 
 # Logs
 *.log
 
 # Local configuration (machine specific paths)
 /config/config.json
+/config/*.local.json
+
+# Docker deployment secrets and downloaded release binaries
+/.env
+/secrets/
+/build/
+/docker/
+/Aufträge/
+/obsidian-mcp-linux-amd64
+/obsidian-mcp-linux-amd64.sha256
+/version-output.txt
+/push-output.txt
 
 # Local data (SQLite database, later)
 /data/*
@@ -21,7 +34,3 @@ vendor/
 # OS files
 .DS_Store
 Thumbs.db
-README.md
-/docs/
-/Aufträge/
-/build/

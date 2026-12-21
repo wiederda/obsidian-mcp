@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 )
 
 // target is the result of resolving a vault-relative path.
@@ -38,10 +39,21 @@ type target struct {
 //   - backslashes are treated as path separators everywhere
 //   - absolute paths, drive letters, UNC paths and colons are rejected
 //   - any ".." segment is rejected instead of being cleaned away
+//   - segments ending in a dot or space are rejected (Windows strips them)
+//   - ASCII control characters and invalid UTF-8 are rejected
 //   - Windows device names (CON, NUL, COM1, ...) are rejected
+//   - paths are bounded to MaxPathBytes
 func cleanRelative(rel string) (string, error) {
-	if strings.ContainsRune(rel, 0) {
-		return "", fmt.Errorf("%w: path contains a NUL byte", ErrInvalidPath)
+	if len(rel) > MaxPathBytes {
+		return "", fmt.Errorf("%w: path exceeds %d bytes", ErrInvalidPath, MaxPathBytes)
+	}
+	if !utf8.ValidString(rel) {
+		return "", fmt.Errorf("%w: path is not valid UTF-8", ErrInvalidPath)
+	}
+	for _, r := range rel {
+		if r == 0 || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: path contains a control character", ErrInvalidPath)
+		}
 	}
 	normalized := strings.ReplaceAll(rel, "\\", "/")
 
@@ -61,6 +73,10 @@ func cleanRelative(rel string) (string, error) {
 	for _, segment := range strings.Split(normalized, "/") {
 		if segment == ".." {
 			return "", fmt.Errorf("%w: %q contains a parent directory reference", ErrOutsideVault, rel)
+		}
+		if segment != "" && segment != "." &&
+			(strings.HasSuffix(segment, ".") || strings.HasSuffix(segment, " ")) {
+			return "", fmt.Errorf("%w: %q contains a segment with a trailing dot or space", ErrInvalidPath, rel)
 		}
 		if isReservedDeviceName(segment) {
 			return "", fmt.Errorf("%w: %q contains the reserved device name %q", ErrInvalidPath, rel, segment)
@@ -112,12 +128,21 @@ func (v *Vault) resolve(rel string) (target, error) {
 	if err != nil {
 		return target{}, err
 	}
+	if err := v.checkRoot(); err != nil {
+		return target{}, err
+	}
+	root := v.rootPath()
 	if clean == "" {
-		info, err := os.Lstat(v.realRoot)
+		info, err := os.Lstat(root)
 		if err != nil {
+			if isRootFailure(err) {
+				cause := classifyUnavailableCause(err)
+				v.markUnavailable(cause)
+				return target{}, fmt.Errorf("%w: %s", ErrUnavailable, cause)
+			}
 			return target{}, fmt.Errorf("cannot inspect vault root: %w", err)
 		}
-		return target{rel: "", linkPath: v.realRoot, realPath: v.realRoot, info: info, exists: true}, nil
+		return target{rel: "", linkPath: root, realPath: root, info: info, exists: true}, nil
 	}
 
 	linkPath, err := v.resolveParent(clean)
@@ -143,7 +168,7 @@ func (v *Vault) resolve(rel string) (target, error) {
 			t.broken = true
 			return t, nil
 		}
-		if !isWithin(v.realRoot, real) {
+		if !isWithin(v.rootPath(), real) {
 			t.external = true
 			return t, nil
 		}
@@ -165,17 +190,18 @@ func (v *Vault) resolveParent(clean string) (string, error) {
 		segments = strings.Split(parent, "/")
 	}
 	base := path.Base(clean)
+	root := v.rootPath()
 
 	for i := len(segments); i >= 0; i-- {
-		candidate := v.realRoot
+		candidate := root
 		if i > 0 {
-			candidate = filepath.Join(v.realRoot, filepath.FromSlash(strings.Join(segments[:i], "/")))
+			candidate = filepath.Join(root, filepath.FromSlash(strings.Join(segments[:i], "/")))
 		}
 		real, err := filepath.EvalSymlinks(candidate)
 		if err != nil {
 			continue
 		}
-		if !isWithin(v.realRoot, real) {
+		if !isWithin(root, real) {
 			return "", fmt.Errorf("%w: %q", ErrOutsideVault, clean)
 		}
 		result := real
@@ -183,14 +209,15 @@ func (v *Vault) resolveParent(clean string) (string, error) {
 			result = filepath.Join(result, segment)
 		}
 		result = filepath.Join(result, base)
-		if !isWithin(v.realRoot, result) {
+		if !isWithin(root, result) {
 			return "", fmt.Errorf("%w: %q", ErrOutsideVault, clean)
 		}
 		return result, nil
 	}
-	// The vault root always exists, so this is only reachable if the root
-	// itself became unavailable after Open.
-	return "", fmt.Errorf("cannot resolve parent directory of %q: vault root is not accessible", clean)
+	// The vault root was reachable when checkRoot ran, so this is only
+	// reachable if the root itself became unavailable in the meantime.
+	v.markUnavailable("configured vault path is not accessible")
+	return "", fmt.Errorf("%w: cannot resolve parent directory of %q", ErrUnavailable, clean)
 }
 
 // isWithin reports whether p is root itself or lies below root. Both paths

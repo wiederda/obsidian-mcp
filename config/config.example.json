@@ -7,6 +7,11 @@
   },
   "server": {
     "address": "127.0.0.1",
-    "port": 49190
+    "port": 49190,
+    "path": "/mcp",
+    "shutdown_timeout": "10s"
+  },
+  "logging": {
+    "path": "../data/service.log"
   }
 }

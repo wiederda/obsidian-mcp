@@ -25,12 +25,25 @@ import (
 	"obsidian-mcp/internal/filesystem"
 )
 
-// Defaults for Options.
+// Defaults and hard upper limits for Options. The upper bounds keep a single
+// request from forcing unbounded parsing, memory or response work while
+// leaving generous room above the defaults.
 const (
 	DefaultMaxResults        = 20
 	DefaultMaxMatchesPerFile = 10
 	DefaultSnippetLength     = 160
 	DefaultMaxFileBytes      = filesystem.DefaultMaxReadBytes
+
+	MaxResultsLimit        = 200
+	MaxMatchesPerFileLimit = 100
+	MaxSnippetLengthLimit  = 1000
+	MaxQueryBytes          = 64 * 1024
+	MaxQueryTerms          = 256
+	MaxTermBytes           = 4096
+	MaxFileBytesLimit      = filesystem.MaxReadBytesLimit
+	// MaxSearchDepth bounds recursive folder traversal to protect the stack
+	// and avoid runaway walks in pathological directory trees.
+	MaxSearchDepth = 64
 )
 
 // Relevance weights. The score of a document is the sum of these
@@ -249,24 +262,33 @@ func Search(vault *filesystem.Vault, opts Options) (*Response, error) {
 		return nil, err
 	}
 
-	sort.SliceStable(resp.Results, func(i, j int) bool {
-		a, b := resp.Results[i], resp.Results[j]
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
-		if len(a.MatchedTerms) != len(b.MatchedTerms) {
-			return len(a.MatchedTerms) > len(b.MatchedTerms)
-		}
-		return a.Path < b.Path
+	// The collector retained only the best maxResults documents while
+	// counting every matching document, so memory stays bounded even for
+	// large vaults with many matches.
+	sort.SliceStable(s.kept, func(i, j int) bool {
+		return documentBetter(s.kept[i], s.kept[j])
 	})
-
-	resp.TotalDocuments = len(resp.Results)
-	if len(resp.Results) > cfg.maxResults {
-		resp.Results = resp.Results[:cfg.maxResults]
-		resp.Truncated = true
+	resp.Results = append(resp.Results, s.kept...)
+	if resp.Results == nil {
+		resp.Results = []DocumentResult{}
 	}
+	resp.TotalDocuments = s.total
+	resp.Truncated = s.total > len(resp.Results)
 	resp.DurationMs = time.Since(start).Milliseconds()
 	return resp, nil
+}
+
+// documentBetter reports whether a ranks before b in the documented result
+// order: higher score, then more matched terms, then lexicographically
+// smaller path.
+func documentBetter(a, b DocumentResult) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if len(a.MatchedTerms) != len(b.MatchedTerms) {
+		return len(a.MatchedTerms) > len(b.MatchedTerms)
+	}
+	return a.Path < b.Path
 }
 
 // normalize validates the options and applies defaults.
@@ -313,11 +335,17 @@ func normalize(opts Options) (*config, error) {
 	if cfg.maxResults == 0 {
 		cfg.maxResults = DefaultMaxResults
 	}
+	if cfg.maxResults > MaxResultsLimit {
+		return nil, fmt.Errorf("%w: MaxResults %d exceeds the limit of %d", ErrInvalidOption, cfg.maxResults, MaxResultsLimit)
+	}
 	if cfg.maxMatchesPerFile < 0 {
 		return nil, fmt.Errorf("%w: MaxMatchesPerFile must not be negative", ErrInvalidOption)
 	}
 	if cfg.maxMatchesPerFile == 0 {
 		cfg.maxMatchesPerFile = DefaultMaxMatchesPerFile
+	}
+	if cfg.maxMatchesPerFile > MaxMatchesPerFileLimit {
+		return nil, fmt.Errorf("%w: MaxMatchesPerFile %d exceeds the limit of %d", ErrInvalidOption, cfg.maxMatchesPerFile, MaxMatchesPerFileLimit)
 	}
 	if cfg.snippetLength < 0 {
 		return nil, fmt.Errorf("%w: SnippetLength must not be negative", ErrInvalidOption)
@@ -325,16 +353,36 @@ func normalize(opts Options) (*config, error) {
 	if cfg.snippetLength == 0 {
 		cfg.snippetLength = DefaultSnippetLength
 	}
+	if cfg.snippetLength > MaxSnippetLengthLimit {
+		return nil, fmt.Errorf("%w: SnippetLength %d exceeds the limit of %d", ErrInvalidOption, cfg.snippetLength, MaxSnippetLengthLimit)
+	}
 	if cfg.maxFileBytes < 0 {
 		return nil, fmt.Errorf("%w: MaxFileBytes must not be negative", ErrInvalidOption)
 	}
 	if cfg.maxFileBytes == 0 {
 		cfg.maxFileBytes = DefaultMaxFileBytes
 	}
+	if cfg.maxFileBytes > MaxFileBytesLimit {
+		return nil, fmt.Errorf("%w: MaxFileBytes %d exceeds the limit of %d", ErrInvalidOption, cfg.maxFileBytes, MaxFileBytesLimit)
+	}
 
+	if len(opts.Query) > MaxQueryBytes {
+		return nil, fmt.Errorf("%w: query exceeds %d bytes", ErrInvalidQuery, MaxQueryBytes)
+	}
+	if !utf8.ValidString(opts.Query) {
+		return nil, fmt.Errorf("%w: query is not valid UTF-8", ErrInvalidQuery)
+	}
 	rawTerms, err := splitQuery(opts.Query)
 	if err != nil {
 		return nil, err
+	}
+	if len(rawTerms) > MaxQueryTerms {
+		return nil, fmt.Errorf("%w: query contains more than %d terms", ErrInvalidQuery, MaxQueryTerms)
+	}
+	for _, raw := range rawTerms {
+		if len(raw) > MaxTermBytes {
+			return nil, fmt.Errorf("%w: query term exceeds %d bytes", ErrInvalidQuery, MaxTermBytes)
+		}
 	}
 	seen := make(map[string]bool, len(rawTerms))
 	for _, raw := range rawTerms {
@@ -397,6 +445,29 @@ type searcher struct {
 	vault    *filesystem.Vault
 	cfg      *config
 	searchID string
+	kept     []DocumentResult
+	total    int
+}
+
+// addResult retains the best cfg.maxResults documents while counting every
+// matching document. Insertion keeps the slice ordered best first.
+func (s *searcher) addResult(r DocumentResult) {
+	s.total++
+	limit := s.cfg.maxResults
+	if len(s.kept) >= limit && !documentBetter(r, s.kept[len(s.kept)-1]) {
+		return
+	}
+	idx := sort.Search(len(s.kept), func(i int) bool {
+		return documentBetter(r, s.kept[i])
+	})
+	if len(s.kept) < limit {
+		// grow below by the single append below
+	} else {
+		s.kept = s.kept[:limit-1]
+	}
+	s.kept = append(s.kept, DocumentResult{})
+	copy(s.kept[idx+1:], s.kept[idx:])
+	s.kept[idx] = r
 }
 
 // walk traverses a vault folder using the vault API. Hidden entries (names
@@ -404,9 +475,25 @@ type searcher struct {
 // are searched. A failure of the starting folder aborts the search; a
 // failure of a subfolder during the walk is recorded as skipped.
 func (s *searcher) walk(dir string, root bool, resp *Response) error {
+	return s.walkDepth(dir, root, 0, resp)
+}
+
+func (s *searcher) walkDepth(dir string, root bool, depth int, resp *Response) error {
+	if depth > MaxSearchDepth {
+		rel := dir
+		if rel == "" {
+			rel = "."
+		}
+		resp.Skipped = append(resp.Skipped, SkippedFile{
+			Path:   rel,
+			Reason: SkipError,
+			Error:  fmt.Sprintf("search recursion exceeds %d levels", MaxSearchDepth),
+		})
+		return nil
+	}
 	entries, err := s.vault.List(dir)
 	if err != nil {
-		if root {
+		if root || errors.Is(err, filesystem.ErrUnavailable) {
 			return fmt.Errorf("search folder %q: %w", displayDir(dir), err)
 		}
 		resp.Skipped = append(resp.Skipped, skippedFromError(displayDir(dir), err))
@@ -418,31 +505,39 @@ func (s *searcher) walk(dir string, root bool, resp *Response) error {
 		}
 		switch entry.Kind {
 		case filesystem.KindDirectory:
-			if err := s.walk(entry.Path, false, resp); err != nil {
+			if err := s.walkDepth(entry.Path, false, depth+1, resp); err != nil {
 				return err
 			}
 		case filesystem.KindFile:
 			if !isMarkdownName(entry.Name) {
 				continue
 			}
-			s.searchFile(entry.Path, resp)
+			if err := s.searchFile(entry.Path, resp); err != nil {
+				return err
+			}
 		}
 		// KindSymlink entries are neither followed nor searched.
 	}
 	return nil
 }
 
-func (s *searcher) searchFile(rel string, resp *Response) {
+func (s *searcher) searchFile(rel string, resp *Response) error {
 	resp.ScannedFiles++
 	res, err := s.vault.Read(rel, filesystem.ReadOptions{MaxBytes: s.cfg.maxFileBytes})
 	if err != nil {
+		// An unavailable vault aborts the search instead of looking like a
+		// partial or empty result.
+		if errors.Is(err, filesystem.ErrUnavailable) {
+			return fmt.Errorf("search file %q: %w", rel, err)
+		}
 		resp.Skipped = append(resp.Skipped, skippedFromError(rel, err))
-		return
+		return nil
 	}
 	doc := analyzeDocument(rel, res.Entry.Name, res.Revision, string(res.Content))
 	if result, ok := s.evaluate(doc); ok {
-		resp.Results = append(resp.Results, result)
+		s.addResult(result)
 	}
+	return nil
 }
 
 func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
@@ -454,7 +549,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 		content  int
 	}
 	hits := make([]termHit, len(cfg.terms))
-	var matches []Match
+	matches := matchCollector{limit: cfg.maxMatchesPerFile}
 
 	for ti, term := range cfg.terms {
 		hit := &hits[ti]
@@ -478,7 +573,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 						m.Heading = doc.headings[hd].title
 						m.HeadingLevel = doc.headings[hd].level
 					}
-					matches = append(matches, m)
+					matches.add(m)
 				}
 			}
 			continue
@@ -507,7 +602,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 						m.Heading = doc.headings[hd].title
 						m.HeadingLevel = doc.headings[hd].level
 					}
-					matches = append(matches, m)
+					matches.add(m)
 				}
 			}
 		}
@@ -515,7 +610,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 		if cfg.types[MatchFilename] {
 			if idx := indexFold(doc.name, term.Text, cfg.caseSensitive); idx >= 0 {
 				hit.filename = true
-				matches = append(matches, Match{
+				matches.add(Match{
 					Type:    MatchFilename,
 					Term:    term.Text,
 					Line:    0,
@@ -535,7 +630,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 					line := doc.lines[hd.lineIndex]
 					start := hd.titleStart + idx
 					end := start + len(term.Text)
-					matches = append(matches, Match{
+					matches.add(Match{
 						Type:         MatchHeading,
 						Term:         term.Text,
 						Heading:      hd.title,
@@ -569,7 +664,7 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 						m.Heading = doc.headings[hd].title
 						m.HeadingLevel = doc.headings[hd].level
 					}
-					matches = append(matches, m)
+					matches.add(m)
 				}
 			}
 		}
@@ -617,40 +712,25 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 		}
 	}
 
-	// Keep the most relevant matches if a file has more than allowed, then
-	// return the kept matches in reading order.
-	sort.SliceStable(matches, func(i, j int) bool {
-		pi, pj := matchPriority(matches[i].Type), matchPriority(matches[j].Type)
+	// The collector kept the most relevant matches up to the limit while
+	// counting all of them. Return the kept matches in reading order.
+	kept := matches.matches
+	totalMatches := matches.total
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].Line != kept[j].Line {
+			return kept[i].Line < kept[j].Line
+		}
+		if kept[i].Column != kept[j].Column {
+			return kept[i].Column < kept[j].Column
+		}
+		pi, pj := matchPriority(kept[i].Type), matchPriority(kept[j].Type)
 		if pi != pj {
 			return pi > pj
 		}
-		if matches[i].Line != matches[j].Line {
-			return matches[i].Line < matches[j].Line
-		}
-		if matches[i].Column != matches[j].Column {
-			return matches[i].Column < matches[j].Column
-		}
-		return matches[i].Term < matches[j].Term
+		return kept[i].Term < kept[j].Term
 	})
-	totalMatches := len(matches)
-	if len(matches) > cfg.maxMatchesPerFile {
-		matches = matches[:cfg.maxMatchesPerFile]
-	}
-	sort.SliceStable(matches, func(i, j int) bool {
-		if matches[i].Line != matches[j].Line {
-			return matches[i].Line < matches[j].Line
-		}
-		if matches[i].Column != matches[j].Column {
-			return matches[i].Column < matches[j].Column
-		}
-		pi, pj := matchPriority(matches[i].Type), matchPriority(matches[j].Type)
-		if pi != pj {
-			return pi > pj
-		}
-		return matches[i].Term < matches[j].Term
-	})
-	for i := range matches {
-		matches[i].ID = matchID(doc.documentID, doc.revision, matches[i])
+	for i := range kept {
+		kept[i].ID = matchID(doc.documentID, doc.revision, kept[i])
 	}
 
 	return DocumentResult{
@@ -662,8 +742,61 @@ func (s *searcher) evaluate(doc *document) (DocumentResult, bool) {
 		MatchedTerms: matchedTerms,
 		Revision:     doc.revision,
 		TotalMatches: totalMatches,
-		Matches:      matches,
+		Matches:      kept,
 	}, true
+}
+
+// matchCollector keeps the best MaxMatchesPerFile matches in the same order
+// as the documented priority (type priority, line, column, term) and counts
+// every match without retaining the others. This bounds memory for files
+// with very many hits while preserving exact TotalMatches counts and the
+// stable selection of earlier matches on ties.
+type matchCollector struct {
+	limit   int
+	total   int
+	matches []Match
+}
+
+func (c *matchCollector) add(m Match) {
+	c.total++
+	if c.limit <= 0 {
+		return
+	}
+	if len(c.matches) < c.limit {
+		c.insert(m)
+		return
+	}
+	// At capacity: only replace the worst kept match if the new one ranks
+	// strictly earlier. Equal matches keep the earlier-collected entry,
+	// matching the previous stable sort.
+	if !matchBefore(m, c.matches[len(c.matches)-1]) {
+		return
+	}
+	c.matches = c.matches[:len(c.matches)-1]
+	c.insert(m)
+}
+
+func (c *matchCollector) insert(m Match) {
+	idx := sort.Search(len(c.matches), func(i int) bool {
+		return matchBefore(m, c.matches[i])
+	})
+	c.matches = append(c.matches, Match{})
+	copy(c.matches[idx+1:], c.matches[idx:])
+	c.matches[idx] = m
+}
+
+func matchBefore(a, b Match) bool {
+	pa, pb := matchPriority(a.Type), matchPriority(b.Type)
+	if pa != pb {
+		return pa > pb
+	}
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	if a.Column != b.Column {
+		return a.Column < b.Column
+	}
+	return a.Term < b.Term
 }
 
 func matchPriority(t MatchType) int {

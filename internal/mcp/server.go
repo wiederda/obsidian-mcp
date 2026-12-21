@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -33,8 +34,9 @@ import (
 // the common rules of all tools in a compact form.
 const ServerInstructions = "Local access to an Obsidian vault. All tool paths are relative " +
 	"to the vault root (forward or backward slashes allowed) and can never leave the vault. " +
-	"Read-only tools: vault_list, vault_tree, vault_read, vault_search. " +
+	"Read-only tools: vault_list, vault_tree, vault_read, vault_search, vault_status. " +
 	"Modifying tools: vault_create, vault_update, vault_append, vault_move, vault_delete. " +
+	"Use vault_status to inspect MCP, vault and SQLite availability when a tool reports VAULT_UNAVAILABLE or storage_error. " +
 	"Use vault_search to find notes and vault_read to fetch content; keep the returned revision " +
 	"and pass it as expect_revision to vault_update or vault_append to avoid overwriting concurrent changes. " +
 	"Optionally record explicit feedback for a vault_search result with vault_feedback " +
@@ -55,6 +57,15 @@ type Options struct {
 	// feedback and vault_feedback reports that feedback storage is
 	// unavailable.
 	Feedback *feedback.Service
+	// Context controls the lifetime of the low-frequency availability
+	// monitor. When non-nil, NewServer starts a background monitor that
+	// rechecks the configured vault path and probes SQLite storage at
+	// MonitorInterval. The CLI passes the process/session context so a
+	// recovered vault becomes available again without a restart.
+	Context context.Context
+	// MonitorInterval overrides DefaultMonitorInterval for the availability
+	// monitor. Non-positive values use the default.
+	MonitorInterval time.Duration
 }
 
 // NewServer creates an MCP server that exposes the given vault as tools.
@@ -81,12 +92,34 @@ func NewServer(vault *filesystem.Vault, opts Options) *sdk.Server {
 		Instructions: ServerInstructions,
 		Logger:       logger,
 		// Start without the SDK's legacy default logging capability; the
-		// tools capability is added automatically when tools are registered.
-		Capabilities: &sdk.ServerCapabilities{},
+		// tools and resources capabilities are added automatically when
+		// tools and the status resource are registered.
+		Capabilities:       &sdk.ServerCapabilities{},
+		SubscribeHandler:   subscribeStatusResource,
+		UnsubscribeHandler: unsubscribeStatusResource,
 	})
 
-	t := &tools{vault: vault, logger: logger, feedback: opts.Feedback}
+	t := &tools{
+		vault:           vault,
+		logger:          logger,
+		feedback:        opts.Feedback,
+		server:          srv,
+		storageStatus:   &storageTracker{},
+		monitorInterval: opts.MonitorInterval,
+	}
 	registerTools(srv, t)
+	srv.AddResource(&sdk.Resource{
+		URI:         StatusResourceURI,
+		Name:        "status",
+		Title:       "Server, vault and SQLite status",
+		Description: "Machine-readable availability status of the MCP server, the configured vault and SQLite storage. Subscribe to this resource to receive resources/updated notifications when availability changes.",
+		MIMEType:    "application/json",
+	}, t.readStatusResource)
+
+	statusSnapshots.Store(srv, t.statusSnapshot)
+	vault.SetAvailabilityListener(t.onVaultAvailabilityChange)
+	t.initStorageStatus()
+	t.startMonitor(opts.Context)
 	return srv
 }
 
@@ -129,9 +162,12 @@ type nopWriteCloser struct {
 func (nopWriteCloser) Close() error { return nil }
 
 type tools struct {
-	vault    *filesystem.Vault
-	logger   *slog.Logger
-	feedback *feedback.Service
+	vault           *filesystem.Vault
+	logger          *slog.Logger
+	feedback        *feedback.Service
+	server          *sdk.Server
+	storageStatus   *storageTracker
+	monitorInterval time.Duration
 }
 
 // registerTools adds all vault and search tools to srv. Every handler maps the
@@ -244,6 +280,16 @@ func registerTools(srv *sdk.Server, t *tools) {
 			"Feedback is used only as an additional relevance factor; it never removes documents from search results.",
 		Annotations: modifying("Record search feedback", false, false),
 	}, recoverHandler(t.logger, t.recordFeedback))
+
+	sdk.AddTool(srv, &sdk.Tool{
+		Name: StatusToolName,
+		Description: "Read-only: report the current availability of the MCP server, the configured vault " +
+			"and SQLite storage as machine-readable status JSON. The vault is checked on a low-frequency " +
+			"background interval, so this call returns the cached state without touching the file system. " +
+			"When a vault tool fails with code VAULT_UNAVAILABLE, the message and retryable flag are safe " +
+			"to inspect; retry the operation later instead of assuming the file is missing.",
+		Annotations: readOnly("Show server, vault and storage status"),
+	}, recoverHandler(t.logger, t.statusTool))
 }
 
 func boolPtr(b bool) *bool { return &b }

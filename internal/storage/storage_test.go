@@ -2,10 +2,14 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func openTestDB(t *testing.T) (*DB, string) {
@@ -277,5 +281,312 @@ func TestFeedbackRatingConstraint(t *testing.T) {
 	}
 	if len(history) != 0 {
 		t.Errorf("invalid insert left feedback behind: %+v", history)
+	}
+}
+
+func TestOpenRejectsTruncatedDatabaseWithoutOverwritingIt(t *testing.T) {
+	db, path := openTestDB(t)
+	if err := db.RecordSearch(SearchRecord{SearchID: "s1", Query: "alpha", Mode: "and"}, []SearchResultRecord{
+		{SearchID: "s1", ResultID: "s1:d1", Path: "a.md", DocumentID: "d1", Revision: "r1"},
+	}); err != nil {
+		t.Fatalf("RecordSearch: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read database: %v", err)
+	}
+	if len(data) < 4096 {
+		t.Fatalf("database unexpectedly small: %d bytes", len(data))
+	}
+	truncated := append([]byte(nil), data[:len(data)/2]...)
+	if err := os.WriteFile(path, truncated, 0o644); err != nil {
+		t.Fatalf("truncate database: %v", err)
+	}
+	// Remove stale sidecar files so Open sees only the damaged database.
+	_ = os.Remove(path + "-wal")
+	_ = os.Remove(path + "-shm")
+	if _, err := Open(path); err == nil {
+		t.Fatal("Open accepted a truncated database")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read database after failed Open: %v", err)
+	}
+	if string(got) != string(truncated) {
+		t.Errorf("failed Open modified the truncated database (got %d bytes, want %d)", len(got), len(truncated))
+	}
+}
+
+func TestPruneSearchHistoryRetainsFeedbackAndBoundsGrowth(t *testing.T) {
+	db, _ := openTestDB(t)
+	base := time.Now().UTC()
+
+	record := func(id string, created time.Time, withFeedback bool) {
+		t.Helper()
+		rec := SearchRecord{SearchID: id, Query: "alpha", Mode: "and", CreatedAt: created}
+		results := []SearchResultRecord{{SearchID: id, ResultID: id + ":d", Path: id + ".md", DocumentID: "d", Revision: "r1"}}
+		if err := db.RecordSearch(rec, results); err != nil {
+			t.Fatalf("RecordSearch(%s): %v", id, err)
+		}
+		if withFeedback {
+			if _, err := db.InsertFeedback(FeedbackRecord{
+				SearchID: id, ResultID: id + ":d", Path: id + ".md", DocumentID: "d",
+				ContentHash: "r1", Rating: "useful",
+			}); err != nil {
+				t.Fatalf("InsertFeedback(%s): %v", id, err)
+			}
+		}
+	}
+
+	record("old-rated", base.Add(-2*time.Hour), true)
+	record("old-unrated", base.Add(-2*time.Hour), false)
+	record("recent", base, false)
+
+	if n, err := db.PruneSearchHistory(0, 0); err != nil || n != 0 {
+		t.Errorf("PruneSearchHistory(0, 0) = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := db.PruneSearchHistory(0, -1); err != nil || n != 0 {
+		t.Errorf("PruneSearchHistory(0, -1) = %d, %v; want 0, nil", n, err)
+	}
+
+	deleted, err := db.PruneSearchHistory(time.Hour, 0)
+	if err != nil {
+		t.Fatalf("PruneSearchHistory by age: %v", err)
+	}
+	if deleted != 1 {
+		t.Errorf("age prune deleted %d records, want 1 (old-unrated)", deleted)
+	}
+	if _, err := db.LookupSearchResult("old-unrated", "old-unrated:d"); !errors.Is(err, ErrSearchNotFound) {
+		t.Errorf("old unrated search survived age prune: %v", err)
+	}
+	if _, err := db.LookupSearchResult("old-rated", "old-rated:d"); err != nil {
+		t.Errorf("rated old search was removed by age prune: %v", err)
+	}
+	if _, err := db.LookupSearchResult("recent", "recent:d"); err != nil {
+		t.Errorf("recent search was removed by age prune: %v", err)
+	}
+
+	for i := 0; i < 8; i++ {
+		record(fmt.Sprintf("bulk-%02d", i), base.Add(time.Duration(i)*time.Second), false)
+	}
+	deleted, err = db.PruneSearchHistory(0, 3)
+	if err != nil {
+		t.Fatalf("PruneSearchHistory by count: %v", err)
+	}
+	// 9 unreferenced searches exist: recent + bulk-00..07. Keep the newest
+	// three (bulk-05..07), delete the other six; old-rated is referenced.
+	if deleted != 6 {
+		t.Errorf("count prune deleted %d records, want 6", deleted)
+	}
+	for _, id := range []string{"bulk-05", "bulk-06", "bulk-07"} {
+		if _, err := db.LookupSearchResult(id, id+":d"); err != nil {
+			t.Errorf("newest search %s was pruned: %v", id, err)
+		}
+	}
+	for _, id := range []string{"recent", "bulk-00", "bulk-04"} {
+		if _, err := db.LookupSearchResult(id, id+":d"); !errors.Is(err, ErrSearchNotFound) {
+			t.Errorf("old unreferenced search %s survived count prune: %v", id, err)
+		}
+	}
+	if _, err := db.LookupSearchResult("old-rated", "old-rated:d"); err != nil {
+		t.Errorf("feedback-referenced search was removed by count prune: %v", err)
+	}
+	history, err := db.FeedbackForDocument("old-rated.md")
+	if err != nil || len(history) != 1 {
+		t.Errorf("feedback history after prunes = %+v, %v; want 1 event", history, err)
+	}
+	if err := db.CheckIntegrity(); err != nil {
+		t.Errorf("integrity after pruning: %v", err)
+	}
+}
+
+func TestRecordSearchBoundsStoredQueryUTF8AndRejectsUnknownFeedback(t *testing.T) {
+	db, _ := openTestDB(t)
+	longQuery := strings.Repeat("ä", MaxStoredQueryBytes) // 2 bytes per rune
+	if err := db.RecordSearch(SearchRecord{SearchID: "s1", Query: longQuery, Mode: "or", Folder: "notes"},
+		[]SearchResultRecord{{SearchID: "s1", ResultID: "s1:d", Path: "notes/a.md", DocumentID: "d", Revision: "rev"}}); err != nil {
+		t.Fatalf("RecordSearch: %v", err)
+	}
+	var stored string
+	if err := db.db.QueryRow(`SELECT query FROM searches WHERE search_id = 's1'`).Scan(&stored); err != nil {
+		t.Fatalf("read stored query: %v", err)
+	}
+	if len(stored) > MaxStoredQueryBytes {
+		t.Errorf("stored query has %d bytes, want <= %d", len(stored), MaxStoredQueryBytes)
+	}
+	if !utf8.ValidString(stored) || !strings.HasPrefix(longQuery, stored) {
+		t.Errorf("stored query is not a valid UTF-8 prefix: %q", stored)
+	}
+
+	// Foreign keys reject feedback for a search/result pair that was never
+	// recorded, even when the search exists but the result does not.
+	if _, err := db.InsertFeedback(FeedbackRecord{
+		SearchID: "s1", ResultID: "s1:missing", Path: "notes/a.md", DocumentID: "d",
+		ContentHash: "rev", Rating: "useful",
+	}); err == nil {
+		t.Error("InsertFeedback stored feedback for an unknown result")
+	}
+	if _, err := db.InsertFeedback(FeedbackRecord{
+		SearchID: "missing", ResultID: "missing:d", Path: "notes/a.md", DocumentID: "d",
+		ContentHash: "rev", Rating: "useful",
+	}); err == nil {
+		t.Error("InsertFeedback stored feedback for an unknown search")
+	}
+	history, err := db.FeedbackForDocument("notes/a.md")
+	if err != nil || len(history) != 0 {
+		t.Errorf("rejected feedback left rows: %+v, %v", history, err)
+	}
+}
+
+func TestStorageConcurrentWritesReadsAndRecordings(t *testing.T) {
+	db, _ := openTestDB(t)
+	if err := db.RecordSearch(SearchRecord{SearchID: "seed", Query: "alpha", Mode: "and"},
+		[]SearchResultRecord{{SearchID: "seed", ResultID: "seed:d", Path: "a.md", DocumentID: "d", Revision: "r1"}}); err != nil {
+		t.Fatalf("seed search: %v", err)
+	}
+
+	const writers = 8
+	const writesPerWriter = 5
+	const recorders = 2
+	const recordingsPerRecorder = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < writesPerWriter; i++ {
+				if _, err := db.InsertFeedback(FeedbackRecord{
+					SearchID: "seed", ResultID: "seed:d", Path: "a.md", DocumentID: "d",
+					ContentHash: "r1", Rating: "useful",
+				}); err != nil {
+					errCh <- fmt.Errorf("writer %d: %w", w, err)
+					return
+				}
+				if _, err := db.RatingCountsForAllRevisions(); err != nil {
+					errCh <- fmt.Errorf("writer %d counts: %w", w, err)
+					return
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if _, err := db.FeedbackForDocument("a.md"); err != nil {
+					errCh <- fmt.Errorf("reader %d history: %w", r, err)
+					return
+				}
+				if _, err := db.LookupSearchResult("seed", "seed:d"); err != nil {
+					errCh <- fmt.Errorf("reader %d lookup: %w", r, err)
+					return
+				}
+			}
+		}(r)
+	}
+	for rec := 0; rec < recorders; rec++ {
+		wg.Add(1)
+		go func(rec int) {
+			defer wg.Done()
+			for i := 0; i < recordingsPerRecorder; i++ {
+				id := fmt.Sprintf("rec-%d-%d", rec, i)
+				if err := db.RecordSearch(SearchRecord{SearchID: id, Query: "beta", Mode: "or"},
+					[]SearchResultRecord{{SearchID: id, ResultID: id + ":d", Path: id + ".md", DocumentID: "d", Revision: "r1"}}); err != nil {
+					errCh <- fmt.Errorf("recorder %d: %w", rec, err)
+					return
+				}
+				if _, err := db.LookupSearchResult(id, id+":d"); err != nil {
+					errCh <- fmt.Errorf("recorder %d lookup: %w", rec, err)
+					return
+				}
+			}
+		}(rec)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("concurrent storage operation failed: %v", err)
+	}
+
+	history, err := db.FeedbackForDocument("a.md")
+	if err != nil {
+		t.Fatalf("FeedbackForDocument: %v", err)
+	}
+	if want := writers * writesPerWriter; len(history) != want {
+		t.Errorf("stored feedback events = %d, want %d", len(history), want)
+	}
+	for rec := 0; rec < recorders; rec++ {
+		for i := 0; i < recordingsPerRecorder; i++ {
+			id := fmt.Sprintf("rec-%d-%d", rec, i)
+			if _, err := db.LookupSearchResult(id, id+":d"); err != nil {
+				t.Errorf("recorded search %s is missing after concurrency: %v", id, err)
+			}
+		}
+	}
+	if err := db.CheckIntegrity(); err != nil {
+		t.Errorf("integrity after concurrent use: %v", err)
+	}
+}
+
+func TestStorageTwoConnectionsShareDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "feedback.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open first: %v", err)
+	}
+	defer first.Close()
+	second, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open second: %v", err)
+	}
+	defer second.Close()
+	if err := first.RecordSearch(SearchRecord{SearchID: "s1", Query: "alpha", Mode: "and"},
+		[]SearchResultRecord{{SearchID: "s1", ResultID: "s1:d", Path: "a.md", DocumentID: "d", Revision: "r1"}}); err != nil {
+		t.Fatalf("RecordSearch: %v", err)
+	}
+	if _, err := second.LookupSearchResult("s1", "s1:d"); err != nil {
+		t.Errorf("second connection cannot see committed search: %v", err)
+	}
+
+	// WAL + busy_timeout must serialize concurrent writers from two
+	// connections without losing events or returning SQLITE_BUSY.
+	const perConn = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2*perConn)
+	for connIndex, conn := range []*DB{first, second} {
+		wg.Add(1)
+		go func(connIndex int, conn *DB) {
+			defer wg.Done()
+			for i := 0; i < perConn; i++ {
+				if _, err := conn.InsertFeedback(FeedbackRecord{
+					SearchID: "s1", ResultID: "s1:d", Path: "a.md", DocumentID: "d",
+					ContentHash: "r1", Rating: "useful",
+				}); err != nil {
+					errCh <- fmt.Errorf("connection %d insert %d: %w", connIndex, i, err)
+					return
+				}
+			}
+		}(connIndex, conn)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("cross-connection write failed: %v", err)
+	}
+	history, err := first.FeedbackForDocument("a.md")
+	if err != nil {
+		t.Fatalf("first history: %v", err)
+	}
+	if len(history) != 2*perConn {
+		t.Errorf("events after two-connection writes = %d, want %d", len(history), 2*perConn)
+	}
+	if err := second.CheckIntegrity(); err != nil {
+		t.Errorf("second integrity: %v", err)
 	}
 }

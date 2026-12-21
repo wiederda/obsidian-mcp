@@ -282,6 +282,120 @@ func TestSearchIdentity(t *testing.T) {
 	}
 }
 
+func TestSearchOptionUpperBoundsAndQueryLimits(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.md", "suchwort")
+
+	invalid := []struct {
+		name string
+		opts Options
+		want error
+	}{
+		{"max results above limit", Options{Query: "x", MaxResults: MaxResultsLimit + 1}, ErrInvalidOption},
+		{"matches per file above limit", Options{Query: "x", MaxMatchesPerFile: MaxMatchesPerFileLimit + 1}, ErrInvalidOption},
+		{"snippet length above limit", Options{Query: "x", SnippetLength: MaxSnippetLengthLimit + 1}, ErrInvalidOption},
+		{"max file bytes above limit", Options{Query: "x", MaxFileBytes: MaxFileBytesLimit + 1}, ErrInvalidOption},
+		{"query too many bytes", Options{Query: strings.Repeat("a", MaxQueryBytes+1)}, ErrInvalidQuery},
+		{"query invalid utf8", Options{Query: string([]byte{'a', 0xff, 'b'})}, ErrInvalidQuery},
+		{"query term too long", Options{Query: strings.Repeat("a", MaxTermBytes+1)}, ErrInvalidQuery},
+		{"query too many terms", Options{Query: strings.Repeat("a ", MaxQueryTerms+1)}, ErrInvalidQuery},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Search(f.v, tc.opts); !errors.Is(err, tc.want) {
+				t.Errorf("Search error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	// Exact upper bounds are accepted, including 256 distinct terms and a
+	// query at the byte limit.
+	terms := make([]string, MaxQueryTerms)
+	for i := range terms {
+		terms[i] = fmt.Sprintf("t%03d", i)
+	}
+	valid := []Options{
+		{Query: "x", MaxResults: MaxResultsLimit, MaxMatchesPerFile: MaxMatchesPerFileLimit,
+			SnippetLength: MaxSnippetLengthLimit, MaxFileBytes: MaxFileBytesLimit},
+		{Query: strings.Join(terms, " ")},
+		{Query: strings.Repeat("a", MaxTermBytes)},
+		{Query: strings.Repeat(" ", MaxQueryBytes-1) + "x"},
+	}
+	for i, opts := range valid {
+		if _, err := Search(f.v, opts); err != nil {
+			t.Errorf("valid boundary options %d rejected: %v", i, err)
+		}
+	}
+}
+
+func TestSearchMatchCollectorKeepsPrioritySelectionAndExactCount(t *testing.T) {
+	t.Run("priority selection", func(t *testing.T) {
+		f := newFixture(t)
+		// Two content matches before a heading match. With capacity 2, the
+		// heading (higher priority) and the earlier content match survive,
+		// returned in reading order.
+		f.write("doc.md", "suchwort erste zeile\nsuchwort zweite zeile\n\n# Abschnitt suchwort\n")
+		resp := mustSearch(t, f, Options{Query: "suchwort", MaxMatchesPerFile: 2})
+		doc := docByPath(t, resp, "doc.md")
+		if doc.TotalMatches != 3 {
+			t.Errorf("TotalMatches = %d, want 3", doc.TotalMatches)
+		}
+		if len(doc.Matches) != 2 {
+			t.Fatalf("kept matches = %d, want 2: %+v", len(doc.Matches), doc.Matches)
+		}
+		if doc.Matches[0].Type != MatchContent || doc.Matches[0].Line != 1 {
+			t.Errorf("first kept match = %+v, want content line 1", doc.Matches[0])
+		}
+		if doc.Matches[1].Type != MatchHeading || doc.Matches[1].Line != 4 {
+			t.Errorf("second kept match = %+v, want heading line 4", doc.Matches[1])
+		}
+	})
+
+	t.Run("limit 100 on many occurrences", func(t *testing.T) {
+		f := newFixture(t)
+		var sb strings.Builder
+		for i := 1; i <= 150; i++ {
+			fmt.Fprintf(&sb, "Zeile %d suchwort\n", i)
+		}
+		f.write("viele.md", sb.String())
+		resp := mustSearch(t, f, Options{Query: "suchwort", MaxMatchesPerFile: MaxMatchesPerFileLimit})
+		doc := docByPath(t, resp, "viele.md")
+		if doc.TotalMatches != 150 {
+			t.Errorf("TotalMatches = %d, want 150", doc.TotalMatches)
+		}
+		if len(doc.Matches) != MaxMatchesPerFileLimit {
+			t.Fatalf("kept matches = %d, want %d", len(doc.Matches), MaxMatchesPerFileLimit)
+		}
+		for i, m := range doc.Matches {
+			if m.Line != i+1 {
+				t.Fatalf("match %d line = %d, want %d", i, m.Line, i+1)
+			}
+		}
+	})
+}
+
+func TestSearchDepthLimitSkipsRunawayTrees(t *testing.T) {
+	f := newFixture(t)
+	f.write("top.md", "suchwort oben")
+	nested := strings.Repeat("a/", MaxSearchDepth+6) + "tief.md"
+	f.write(nested, "suchwort tief")
+
+	resp := mustSearch(t, f, Options{Query: "suchwort"})
+	if got := pathsOf(resp); !reflect.DeepEqual(got, []string{"top.md"}) {
+		t.Errorf("results = %v, want only [top.md]", got)
+	}
+	found := false
+	for _, sk := range resp.Skipped {
+		if sk.Reason == SkipError && strings.Contains(sk.Error, "search recursion exceeds") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("deep tree was not reported as skipped recursion: %+v", resp.Skipped)
+	}
+}
+
 func TestSearchResultIDsUniqueAcrossResults(t *testing.T) {
 	f := newFixture(t)
 	for i := 0; i < 5; i++ {

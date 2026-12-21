@@ -298,6 +298,45 @@ func TestAddFeedbackValidationRejectsWithoutPartialPersistence(t *testing.T) {
 	if len(history) != 0 {
 		t.Errorf("invalid feedback was partially persisted: %+v", history)
 	}
+
+	// Invalid UTF-8 and NUL characters in reasons are rejected; oversized IDs
+	// are rejected before reaching storage.
+	extra := []struct {
+		name string
+		req  FeedbackRequest
+		want error
+	}{
+		{
+			"invalid utf8 reason",
+			FeedbackRequest{SearchID: resp1.SearchID, ResultID: resultA, Rating: RatingUseful, Reason: string([]byte{'a', 0xff, 'b'})},
+			ErrInvalidReason,
+		},
+		{
+			"NUL reason",
+			FeedbackRequest{SearchID: resp1.SearchID, ResultID: resultA, Rating: RatingUseful, Reason: "a\x00b"},
+			ErrInvalidReason,
+		},
+		{
+			"oversized search id",
+			FeedbackRequest{SearchID: strings.Repeat("s", MaxIDLength+1), ResultID: resultA, Rating: RatingUseful},
+			ErrUnknownSearch,
+		},
+		{
+			"oversized result id",
+			FeedbackRequest{SearchID: resp1.SearchID, ResultID: strings.Repeat("r", MaxIDLength+1), Rating: RatingUseful},
+			ErrUnknownResult,
+		},
+	}
+	for _, tc := range extra {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := h.svc.AddFeedback(tc.req, h.checker); !errors.Is(err, tc.want) {
+				t.Errorf("AddFeedback error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	if history, err := h.svc.HistoryForDocument("notes/a.md"); err != nil || len(history) != 0 {
+		t.Errorf("invalid input was partially persisted: %+v, %v", history, err)
+	}
 }
 
 func resultIDByPath(resp *search.Response, path string) string {

@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +30,14 @@ const (
 	DefaultTreeDepth = 8
 	// DefaultTreeMaxEntries is the entry limit used by Tree when MaxEntries is 0.
 	DefaultTreeMaxEntries = 10000
+	// MaxPathBytes bounds vault-relative path strings.
+	MaxPathBytes = 32 * 1024
+	// MaxReadBytesLimit is the largest explicit Read max_bytes value.
+	MaxReadBytesLimit = 64 << 20
+	// MaxTreeDepth is the largest accepted Tree MaxDepth value.
+	MaxTreeDepth = 64
+	// MaxTreeEntriesLimit is the largest accepted Tree MaxEntries value.
+	MaxTreeEntriesLimit = 100000
 )
 
 // Sentinel errors. Callers can inspect them with errors.Is.
@@ -65,6 +72,8 @@ var (
 	ErrConflict = errors.New("file was modified concurrently")
 	// ErrTooManyEntries marks a Tree traversal that hit MaxEntries.
 	ErrTooManyEntries = errors.New("too many entries")
+	// ErrInvalidOption marks an option value outside its accepted range.
+	ErrInvalidOption = errors.New("invalid option")
 )
 
 // Kind describes the type of a vault entry.
@@ -166,44 +175,47 @@ type TreeOptions struct {
 
 // Vault is a safe handle for the configured vault directory.
 // It is safe for concurrent use; write operations are serialized.
+//
+// In addition to the resolved directory used for safe access, a Vault keeps
+// the configured path and the identity of the directory that was reachable
+// when it last became available. The identity prevents an unmounted NAS
+// mountpoint (or a local placeholder directory left at the mountpoint) from
+// being mistaken for the configured vault. See availability.go.
 type Vault struct {
-	realRoot string
-	writeMu  sync.Mutex
+	configured string
+
+	stateMu      sync.RWMutex
+	probeMu      sync.Mutex
+	realRoot     string
+	identity     *rootIdentity
+	availability Availability
+	listener     func(Availability)
+
+	writeMu sync.Mutex
 }
 
 // Open validates that path is an existing, readable directory and returns a
-// Vault bound to its normalized, absolute form. Symbolic links in the path
-// are resolved once so that all later containment checks use the real path.
-// Missing or inaccessible directories are reported as errors; there is no
-// fallback to another directory.
+// strict Vault handle. It is kept for callers and tests that require a
+// reachable vault immediately. Missing or inaccessible directories are
+// reported as errors; there is no fallback to another directory.
+//
+// Server startup uses OpenConfigured instead, which accepts temporarily
+// unavailable paths and represents them through Status.
 func Open(path string) (*Vault, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("%w: vault path is empty", ErrInvalidPath)
-	}
-	abs, err := filepath.Abs(path)
+	v, err := OpenConfigured(path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resolve vault path %q: %w", path, err)
+		return nil, err
 	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return nil, fmt.Errorf("vault %q is not accessible: %w", path, err)
+	if !v.Available() {
+		return nil, fmt.Errorf("vault %q is not accessible: %s", path, v.Status().Cause)
 	}
-	info, err := os.Stat(real)
-	if err != nil {
-		return nil, fmt.Errorf("vault %q is not accessible: %w", path, err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("vault path %q is not a directory", path)
-	}
-	if _, err := os.ReadDir(real); err != nil {
-		return nil, fmt.Errorf("vault %q is not readable: %w", path, err)
-	}
-	return &Vault{realRoot: real}, nil
+	return v, nil
 }
 
-// Root returns the normalized absolute vault directory.
+// Root returns the normalized absolute path currently used for the vault.
+// While the vault is unavailable this is the configured absolute path.
 func (v *Vault) Root() string {
-	return v.realRoot
+	return v.rootPath()
 }
 
 // ExistingRevision returns the revision (SHA-256 hex) of an existing text
@@ -217,14 +229,32 @@ func (v *Vault) ExistingRevision(rel string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(path)
+	root, err := v.openRoot()
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	anchored, err := v.relUnderRoot(path)
+	if err != nil {
+		return "", err
+	}
+	f, err := root.Open(anchored)
+	if err != nil {
+		return "", fmt.Errorf("cannot open %q: %w", displayPath(t.rel), wrapRootError(err))
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("cannot inspect %q: %w", displayPath(t.rel), err)
 	}
 	if err := requireRegular(info); err != nil {
 		return "", fmt.Errorf("%s: %w", displayPath(t.rel), err)
 	}
-	return hashFile(path)
+	rev, err := hashReader(f)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", displayPath(t.rel), wrapRootError(err))
+	}
+	return rev, nil
 }
 
 // entryFor builds an Entry for an already resolved filesystem path.
@@ -254,7 +284,7 @@ func (v *Vault) entryFor(rel, abs string, info fs.FileInfo, depth int) Entry {
 		switch {
 		case err != nil:
 			e.BrokenLink = true
-		case !isWithin(v.realRoot, target):
+		case !isWithin(v.rootPath(), target):
 			e.ExternalTarget = true
 		}
 	}
