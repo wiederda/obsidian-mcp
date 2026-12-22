@@ -141,7 +141,7 @@ func NewHTTPHandler(srv *sdk.Server, opts HTTPOptions) (http.Handler, error) {
 	streamable := sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return srv },
 		&sdk.StreamableHTTPOptions{
-			Logger:         logger,
+			Logger:         sdkLogger(logger),
 			SessionTimeout: sessionTimeout,
 		},
 	)

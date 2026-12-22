@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,8 +102,11 @@ func (v *Vault) Tree(rel string, opts TreeOptions) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// os.Root.FS requires slash-separated fs.FS paths on every platform;
+	// filepath.Clean would convert them to backslashes on Windows, which the
+	// root file system rejects with "invalid argument".
 	baseFS := filepath.ToSlash(baseRel)
-	basePath := filepath.Clean(baseFS)
+	basePath := path.Clean(baseFS)
 
 	var entries []Entry
 	err = fs.WalkDir(root.FS(), basePath, func(p string, d fs.DirEntry, walkErr error) error {

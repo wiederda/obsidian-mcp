@@ -90,7 +90,7 @@ func NewServer(vault *filesystem.Vault, opts Options) *sdk.Server {
 		Version:     version,
 	}, &sdk.ServerOptions{
 		Instructions: ServerInstructions,
-		Logger:       logger,
+		Logger:       sdkLogger(logger),
 		// Start without the SDK's legacy default logging capability; the
 		// tools and resources capabilities are added automatically when
 		// tools and the status resource are registered.

@@ -161,6 +161,16 @@ func TestTree(t *testing.T) {
 		t.Errorf("unexpected depths: %+v", sub)
 	}
 
+	// A nested starting directory must work on Windows too, where fs.FS
+	// paths stay slash-separated even though OS paths use backslashes.
+	nested, err := f.v.Tree("dir/sub", TreeOptions{})
+	if err != nil {
+		t.Fatalf("Tree(dir/sub): %v", err)
+	}
+	if got, want := pathsOf(nested), []string{"dir/sub/c.md", "dir/sub/deep", "dir/sub/deep/d.md"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Tree(dir/sub) = %v, want %v", got, want)
+	}
+
 	// Default depth reaches all levels.
 	all, err := f.v.Tree("", TreeOptions{})
 	if err != nil {
