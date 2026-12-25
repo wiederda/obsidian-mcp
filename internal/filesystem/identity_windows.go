@@ -2,10 +2,7 @@
 
 package filesystem
 
-import (
-	"io/fs"
-	"os"
-)
+import "io/fs"
 
 // stableFileInfo re-stats path through an open handle. On Windows os.Stat
 // returns a fileStat that loads the volume serial number and file index
@@ -17,7 +14,7 @@ func stableFileInfo(path string, info fs.FileInfo) fs.FileInfo {
 	if path == "" {
 		return info
 	}
-	f, err := os.Open(path)
+	f, err := openDirectoryForProbe(path)
 	if err != nil {
 		return info
 	}

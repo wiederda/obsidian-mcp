@@ -53,6 +53,10 @@ var (
 	// ErrResultMismatch means the result ID exists, but belongs to another
 	// search than the given search ID.
 	ErrResultMismatch = errors.New("storage: result does not belong to search")
+	// ErrResultIdentityMismatch means the search result exists for the given
+	// search, but its recorded path, document ID or revision does not match
+	// the expected feedback identity.
+	ErrResultIdentityMismatch = errors.New("storage: search result identity does not match")
 )
 
 // DB is a handle to the central SQLite database.
@@ -78,6 +82,16 @@ type SearchResultRecord struct {
 	Path       string
 	DocumentID string
 	Revision   string
+}
+
+// RecordSearchResult reports the outcome of the retention pass that follows a
+// successfully stored search. It is only returned after the search and its
+// results were committed. RetentionError is non-nil when the retention pass
+// failed; the search itself remains stored, so callers must report this as a
+// diagnostic rather than as a failure of RecordSearch.
+type RecordSearchResult struct {
+	Pruned         int64
+	RetentionError error
 }
 
 // FeedbackRecord is one immutable feedback event.
@@ -356,11 +370,18 @@ func (s *DB) migrate() error {
 	return nil
 }
 
-// RecordSearch stores one search invocation and the identities of its
-// results in a single transaction.
-func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error {
+// RecordSearch stores one search invocation and the identities of its results
+// in a single transaction and then applies search-history retention.
+//
+// Storing the search and running retention are reported separately. Any error
+// before or during commit is returned as an error, nothing is stored and
+// retention is not run. Once the transaction is committed, the search remains
+// stored even if the subsequent retention fails: that failure is returned in
+// RecordSearchResult.RetentionError instead of as an error of RecordSearch, and
+// the search is never stored a second time.
+func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) (RecordSearchResult, error) {
 	if strings.TrimSpace(rec.SearchID) == "" {
-		return errors.New("storage: search ID must not be empty")
+		return RecordSearchResult{}, errors.New("storage: search ID must not be empty")
 	}
 	createdAt := rec.CreatedAt
 	if createdAt.IsZero() {
@@ -369,7 +390,7 @@ func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error 
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("storage: cannot record search: %w", err)
+		return RecordSearchResult{}, fmt.Errorf("storage: cannot record search: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -377,7 +398,7 @@ func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error 
 		`INSERT INTO searches (search_id, query, mode, folder, created_at) VALUES (?, ?, ?, ?, ?)`,
 		rec.SearchID, truncateUTF8(rec.Query, MaxStoredQueryBytes), rec.Mode, rec.Folder, createdAt.UTC().UnixNano(),
 	); err != nil {
-		return fmt.Errorf("storage: cannot record search: %w", err)
+		return RecordSearchResult{}, fmt.Errorf("storage: cannot record search: %w", err)
 	}
 	for _, r := range results {
 		if r.ResultID == "" || r.Path == "" {
@@ -387,16 +408,17 @@ func (s *DB) RecordSearch(rec SearchRecord, results []SearchResultRecord) error 
 			`INSERT INTO search_results (search_id, result_id, path, document_id, revision) VALUES (?, ?, ?, ?, ?)`,
 			rec.SearchID, r.ResultID, r.Path, r.DocumentID, r.Revision,
 		); err != nil {
-			return fmt.Errorf("storage: cannot record search result: %w", err)
+			return RecordSearchResult{}, fmt.Errorf("storage: cannot record search result: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: cannot record search: %w", err)
+		return RecordSearchResult{}, fmt.Errorf("storage: cannot record search: %w", err)
 	}
-	if _, err := s.PruneSearchHistory(DefaultSearchRetention, DefaultSearchHistoryKeep); err != nil {
-		return fmt.Errorf("storage: cannot prune search history: %w", err)
+	pruned, err := s.PruneSearchHistory(DefaultSearchRetention, DefaultSearchHistoryKeep)
+	if err != nil {
+		return RecordSearchResult{RetentionError: err}, nil
 	}
-	return nil
+	return RecordSearchResult{Pruned: pruned}, nil
 }
 
 // truncateUTF8 returns at most max bytes of s without splitting a UTF-8
@@ -495,28 +517,61 @@ func (s *DB) LookupSearchResult(searchID, resultID string) (SearchResultRecord, 
 	return SearchResultRecord{}, fmt.Errorf("storage: cannot look up search result: %w", err)
 }
 
-// InsertFeedback appends one immutable feedback event and returns it with its
-// assigned ID and creation time.
+// InsertFeedback atomically appends one immutable feedback event and returns
+// it with its assigned ID and creation time.
+//
+// The conditional INSERT ... SELECT ... RETURNING succeeds only when the
+// referenced search result still exists and its search ID, result ID, path,
+// document ID and revision match rec. SQLite executes this as one atomic
+// statement, so concurrent search-history retention cannot remove the result
+// between validation and insertion: either the feedback is stored first (and
+// retention then keeps the referenced search), or retention removes the result
+// first (and no feedback is inserted). Missing or changed targets are reported
+// with the sentinel errors of this package; genuine database errors are
+// returned as wrapped storage errors instead.
 func (s *DB) InsertFeedback(rec FeedbackRecord) (FeedbackRecord, error) {
 	createdAt := rec.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	res, err := s.db.Exec(
+	var id int64
+	err := s.db.QueryRow(
 		`INSERT INTO feedback (search_id, result_id, path, document_id, content_hash, rating, reason, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.SearchID, rec.ResultID, rec.Path, rec.DocumentID, rec.ContentHash, rec.Rating, rec.Reason, createdAt.UTC().UnixNano(),
-	)
+		 SELECT sr.search_id, sr.result_id, sr.path, sr.document_id, sr.revision, ?, ?, ?
+		 FROM search_results AS sr
+		 WHERE sr.search_id = ? AND sr.result_id = ? AND sr.path = ? AND sr.document_id = ? AND sr.revision = ?
+		 RETURNING id`,
+		rec.Rating, rec.Reason, createdAt.UTC().UnixNano(),
+		rec.SearchID, rec.ResultID, rec.Path, rec.DocumentID, rec.ContentHash,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return FeedbackRecord{}, s.missingFeedbackTargetError(rec)
+	}
 	if err != nil {
 		return FeedbackRecord{}, fmt.Errorf("storage: cannot insert feedback: %w", err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return FeedbackRecord{}, fmt.Errorf("storage: cannot read feedback ID: %w", err)
 	}
 	rec.ID = id
 	rec.CreatedAt = createdAt.UTC()
 	return rec, nil
+}
+
+// missingFeedbackTargetError determines why a conditional feedback insert
+// selected no search result row. Existing missing-identity errors are reused;
+// a row that exists with a different path, document ID or revision becomes
+// ErrResultIdentityMismatch so callers never silently replace the checked
+// document identity.
+func (s *DB) missingFeedbackTargetError(rec FeedbackRecord) error {
+	current, err := s.LookupSearchResult(rec.SearchID, rec.ResultID)
+	if err != nil {
+		return err
+	}
+	if current.Path != rec.Path || current.DocumentID != rec.DocumentID || current.Revision != rec.ContentHash {
+		return ErrResultIdentityMismatch
+	}
+	// The conditional insert saw no matching row, but the same identity is
+	// visible now (for example after a concurrent delete and recreate). Do not
+	// retry silently or report a retention conflict.
+	return fmt.Errorf("%w: search result changed during feedback insert", ErrResultIdentityMismatch)
 }
 
 const feedbackColumns = `id, search_id, result_id, path, document_id, content_hash, rating, reason, created_at`

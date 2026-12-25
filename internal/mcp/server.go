@@ -71,6 +71,13 @@ type Options struct {
 // NewServer creates an MCP server that exposes the given vault as tools.
 // The vault must not be nil; it is safe for concurrent use by the server.
 func NewServer(vault *filesystem.Vault, opts Options) *sdk.Server {
+	return newServer(vault, opts, nil)
+}
+
+// newServer is NewServer with an internal hook to adjust the tool state before
+// the server starts. Production callers use NewServer and pass nil; tests use
+// the hook to inject deterministic failures of the score lookup.
+func newServer(vault *filesystem.Vault, opts Options, configure func(*tools)) *sdk.Server {
 	if vault == nil {
 		panic("mcp: vault must not be nil")
 	}
@@ -106,6 +113,12 @@ func NewServer(vault *filesystem.Vault, opts Options) *sdk.Server {
 		server:          srv,
 		storageStatus:   &storageTracker{},
 		monitorInterval: opts.MonitorInterval,
+	}
+	if t.feedback != nil {
+		t.scoreForRevision = t.feedback.ScoreForRevision
+	}
+	if configure != nil {
+		configure(t)
 	}
 	registerTools(srv, t)
 	srv.AddResource(&sdk.Resource{
@@ -168,6 +181,14 @@ type tools struct {
 	server          *sdk.Server
 	storageStatus   *storageTracker
 	monitorInterval time.Duration
+	// monitorDone is closed when the availability monitor goroutine started
+	// with Options.Context exits. It lets tests wait for a clean monitor
+	// shutdown before removing test resources.
+	monitorDone <-chan struct{}
+	// scoreForRevision reads the feedback score after a feedback event was
+	// stored. NewServer wires it to feedback.ScoreForRevision; the field lets
+	// tests inject a deterministic score lookup failure.
+	scoreForRevision func(path, contentHash string) (feedback.Score, error)
 }
 
 // registerTools adds all vault and search tools to srv. Every handler maps the

@@ -27,7 +27,8 @@ type feedbackOutput struct {
 	Rating     string    `json:"rating" jsonschema:"Stored rating value."`
 	Reason     string    `json:"reason,omitempty" jsonschema:"Stored reason, if one was given."`
 	CreatedAt  time.Time `json:"created_at" jsonschema:"UTC time at which the feedback event was stored."`
-	ScoreAfter float64   `json:"score_after" jsonschema:"Current feedback score of the rated document revision after this event, in the range -1 to +1."`
+	ScoreAfter *float64  `json:"score_after" jsonschema:"Current feedback score of the rated document revision after this event, in the range -1 to +1. Null when no valid score exists (for example only neutral ratings) or when score calculation failed; inspect score_error for a calculation failure."`
+	ScoreError string    `json:"score_error,omitempty" jsonschema:"Machine-readable error code set only when the feedback event was stored but the score could not be calculated; currently storage_error. The feedback remains stored."`
 }
 
 // recordFeedback implements vault_feedback. The client only passes IDs and
@@ -56,13 +57,24 @@ func (t *tools) recordFeedback(_ context.Context, _ *sdk.CallToolRequest, in fee
 
 	// The score is informative and uses the same revision-specific identity
 	// as the feedback event itself. A score lookup failure does not undo the
-	// already stored feedback event.
-	var score float64
-	if sc, serr := t.feedback.ScoreForRevision(fb.Path, fb.ContentHash); serr == nil {
-		score = sc.Value
+	// already stored feedback event or turn the tool result into an error:
+	// score_after stays null and score_error identifies the failure, so the
+	// client can distinguish it from a valid score of 0.
+	var scoreAfter *float64
+	scoreError := ""
+	scoreLookup := t.scoreForRevision
+	if scoreLookup == nil {
+		scoreLookup = t.feedback.ScoreForRevision
+	}
+	if sc, serr := scoreLookup(fb.Path, fb.ContentHash); serr == nil {
+		if sc.Valid {
+			score := sc.Value
+			scoreAfter = &score
+		}
 	} else {
 		t.logger.Warn("cannot compute feedback score", "tool", "vault_feedback", "error", serr)
 		t.recordStorageFailure(serr)
+		scoreError = codeFeedbackStorage
 	}
 
 	return nil, feedbackOutput{
@@ -73,7 +85,8 @@ func (t *tools) recordFeedback(_ context.Context, _ *sdk.CallToolRequest, in fee
 		Rating:     fb.Rating,
 		Reason:     fb.Reason,
 		CreatedAt:  fb.CreatedAt,
-		ScoreAfter: score,
+		ScoreAfter: scoreAfter,
+		ScoreError: scoreError,
 	}, nil
 }
 

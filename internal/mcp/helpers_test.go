@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +31,21 @@ type fixture struct {
 	cancel   context.CancelFunc
 }
 
+// waitForMonitorStop waits until the availability monitor goroutine started
+// with Options.Context has exited. Fixtures call it before closing storage or
+// removing temporary directories.
+func waitForMonitorStop(t *testing.T, serverTools *tools) {
+	t.Helper()
+	if serverTools == nil || serverTools.monitorDone == nil {
+		return
+	}
+	select {
+	case <-serverTools.monitorDone:
+	case <-time.After(5 * time.Second):
+		t.Errorf("availability monitor did not stop after context cancellation")
+	}
+}
+
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	return newFixtureWithMonitor(t, 0)
@@ -37,6 +54,20 @@ func newFixture(t *testing.T) *fixture {
 // newFixtureWithMonitor creates a fixture whose availability monitor runs at
 // the given interval (0 uses the production default).
 func newFixtureWithMonitor(t *testing.T, interval time.Duration) *fixture {
+	t.Helper()
+	return newFixtureWithSetup(t, interval, nil)
+}
+
+// newFixtureWithSetup creates a fixture like newFixtureWithMonitor and lets a
+// test adjust the internal tool state before the server handles requests.
+func newFixtureWithSetup(t *testing.T, interval time.Duration, configure func(*tools)) *fixture {
+	t.Helper()
+	return newFixtureWithSetupAndLogger(t, interval, configure, nil)
+}
+
+// newFixtureWithSetupAndLogger is newFixtureWithSetup with a caller-supplied
+// diagnostic logger, so tests can assert warnings emitted by tool handlers.
+func newFixtureWithSetupAndLogger(t *testing.T, interval time.Duration, configure func(*tools), logger *slog.Logger) *fixture {
 	t.Helper()
 	root := t.TempDir()
 	vault, err := filesystem.Open(root)
@@ -50,11 +81,19 @@ func newFixtureWithMonitor(t *testing.T, interval time.Duration) *fixture {
 	fb := feedback.New(store)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	server := NewServer(vault, Options{
+	var serverTools *tools
+	wrappedConfigure := func(t *tools) {
+		serverTools = t
+		if configure != nil {
+			configure(t)
+		}
+	}
+	server := newServer(vault, Options{
 		Feedback:        fb,
 		Context:         ctx,
 		MonitorInterval: interval,
-	})
+		Logger:          logger,
+	}, wrappedConfigure)
 	serverTransport, clientTransport := sdk.NewInMemoryTransports()
 	done := make(chan error, 1)
 	go func() { done <- server.Run(ctx, serverTransport) }()
@@ -76,6 +115,7 @@ func newFixtureWithMonitor(t *testing.T, interval time.Duration) *fixture {
 		case <-time.After(5 * time.Second):
 			t.Errorf("server did not stop after session close")
 		}
+		waitForMonitorStop(t, serverTools)
 		if err := store.Close(); err != nil {
 			t.Errorf("store.Close: %v", err)
 		}
@@ -85,6 +125,42 @@ func newFixtureWithMonitor(t *testing.T, interval time.Duration) *fixture {
 
 func (f *fixture) abs(rel string) string {
 	return filepath.Join(f.root, filepath.FromSlash(rel))
+}
+
+// installRetentionFailure creates a deterministic SQLite trigger that aborts
+// deleting an old unreferenced search, so the retention pass after a recorded
+// search fails without relying on timing or random database errors.
+func installRetentionFailure(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite connection: %v", err)
+	}
+	defer db.Close()
+	old := time.Now().UTC().Add(-storage.DefaultSearchRetention - time.Hour).UnixNano()
+	if _, err := db.Exec(
+		`INSERT INTO searches (search_id, query, mode, folder, created_at) VALUES ('old-retention-target', 'old', 'and', '', ?)`,
+		old,
+	); err != nil {
+		t.Fatalf("seed old search for retention failure: %v", err)
+	}
+	if _, err := db.Exec(`
+WITH digits(v) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
+nums(n) AS (
+	SELECT 1 + d0.v + 10*d1.v + 100*d2.v + 1000*d3.v
+	FROM digits AS d0, digits AS d1, digits AS d2, digits AS d3
+)
+INSERT INTO searches (search_id, query, mode, folder, created_at)
+SELECT printf('newer-%05d', n), 'seed', 'and', '', ?
+FROM nums
+WHERE n <= ?`, time.Now().UTC().UnixNano(), storage.DefaultSearchHistoryKeep); err != nil {
+		t.Fatalf("seed newer searches for retention failure: %v", err)
+	}
+	if _, err := db.Exec(
+		`CREATE TRIGGER reject_search_delete BEFORE DELETE ON searches BEGIN SELECT RAISE(ABORT, 'injected retention failure'); END`,
+	); err != nil {
+		t.Fatalf("create retention failure trigger: %v", err)
+	}
 }
 
 func (f *fixture) write(rel, content string) {

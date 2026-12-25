@@ -9,8 +9,13 @@ Die Anwenderdokumentation beginnt in [`README.md`](README.md). Fachliche
 Detailbeschreibungen der internen Pakete stehen unter
 [`docs/developer/`](docs/developer/).
 
-**Stand:** 2026-12-20, Aufträge 1 bis 9a umgesetzt, Auftrag 10
-(Anwenderdokumentation) abgeschlossen. Maßgeblich ist stets der aktuelle
+**Stand:** 2026-12-25, Aufträge 1 bis 9a umgesetzt, Auftrag 10
+(Anwenderdokumentation) abgeschlossen, zusätzliche Konflikterkennung für
+`expect_revision`, getrennte Fehlerbehandlung der Score-Berechnung in
+`vault_feedback`, die Dateirevisionsprüfung von `AddFeedback` außerhalb des
+Schreib-Locks, die atomare Feedback-Speicherung gegenüber der
+Suchhistorien-Retention sowie die getrennte Behandlung von Suchspeicherung und
+Retention in `RecordSearch` umgesetzt. Maßgeblich ist stets der aktuelle
 Repository-Stand; ältere Auftragstexte oder frühere README-Fassungen können
 überholte Zwischenstände enthalten.
 
@@ -331,6 +336,186 @@ Grundsätze:
 - Keine Änderungen an Programmcode, CLI, Konfigurationsformat, Datenbank oder
   Architektur; offene Fragen/Inkonsistenzen sind dokumentiert.
 
+### Auftrag – `expect_revision`: zusätzliche Konflikterkennung
+
+- `Vault.Update` und `Vault.Append` prüfen `ExpectRevision` weiterhin vor dem
+  Schreiben und zusätzlich unmittelbar vor dem Umbenennen der temporären Datei
+  (`internal/filesystem/operations.go`). Weicht die Revision ab, wird der
+  Schreibvorgang mit `ErrConflict` abgebrochen; Zieldatei und externer Inhalt
+  bleiben unverändert, die temporäre Datei wird entfernt. Eine zwischenzeitlich
+  gelöschte oder ersetzte Datei wird nicht wiederhergestellt; Fehler beim
+  erneuten Lesen brechen den Schreibvorgang ab.
+- Deterministische Tests in `internal/filesystem/operations_test.go` decken
+  reguläre `Update`-/`Append`-Aufrufe mit aktueller Revision, externe Änderung
+  vor dem ersten Vergleich und zwischen den Prüfungen, externe Löschung und
+  Ersetzung, unveränderten externen Inhalt bei Konflikt, entfernte temporäre
+  Dateien, Schreibvorgänge ohne `ExpectRevision` sowie die bestehenden
+  parallelen Schreibzugriffe ab.
+- Verbleibendes Restrisiko: Zwischen der abschließenden Revisionsprüfung und
+  dem Umbenennen bleibt ein kleines Zeitfenster, weil eine portable atomare
+  Compare-and-Swap-Operation für Dateiinhalt und Umbenennen mit den normalen
+  Go-Dateisystem-APIs nicht verfügbar ist. Es wird kein garantierter Schutz
+  gegen sämtliche externen Schreibzugriffe zugesagt. Öffentliche API,
+  MCP-Tool-Schema, Revision-Format und Konfiguration bleiben unverändert.
+
+### Auftrag – `vault_feedback`: Fehler bei der Score-Berechnung
+
+- Feedback-Speicherung und Score-Ermittlung werden in `vault_feedback` als
+  getrennte Ergebnisse behandelt (`internal/mcp/feedback_tools.go`). Nach
+  erfolgreichem `AddFeedback` bleibt der Tool-Aufruf auch bei fehlgeschlagener
+  Score-Abfrage erfolgreich; das gespeicherte Ereignis bleibt erhalten und wird
+  nicht erneut gespeichert.
+- `feedbackOutput.ScoreAfter` ist nullable (`*float64`): bei gültigem Score
+  (auch `0`) ein Zahlenwert; bei fehlgeschlagener Berechnung `null` zusammen mit
+  `score_error` (`storage_error`); ohne gültigen Score (z. B. nur neutrale
+  Bewertungen) ebenfalls `null`, aber ohne `score_error`. Die erfolgreiche
+  Ausgabe für gültige Scores bleibt unverändert; auf ein zusätzliches
+  `success`-Feld wurde zugunsten der Kompatibilität verzichtet.
+- Rohe Fehler werden weiterhin nur protokolliert; ein Score-Fehler wird nicht
+  als `IsError`-Tool-Fehler oder Fehler der Feedback-Speicherung ausgegeben.
+  Öffentliche Feedback-API, Datenbankschema, Score-Formel und Ranking bleiben
+  unverändert.
+- Deterministische Tests in `internal/mcp/feedback_tools_test.go` decken ab:
+  Speicherung und Score erfolgreich, gültiger Score `0`, nur neutrale
+  Bewertungen ohne gültigen Score, Score-Abfragefehler nach erfolgreicher
+  Speicherung (exakt ein gespeichertes Ereignis, `score_after: null`,
+  `score_error`) sowie fehlgeschlagene Speicherung ohne gespeichertes Ereignis.
+  Dafür erhält der interne Serveraufbau einen nur in Tests genutzten Hook
+  (`newServer`/`scoreForRevision`).
+
+### Auftrag – `AddFeedback`: Dateirevisionsprüfung außerhalb des Schreib-Locks
+
+- `Service.AddFeedback` (`internal/feedback/feedback.go`) führt die erste
+  Datenbankprüfung (`LookupSearchResult`) und den optionalen `RevisionChecker`
+  ohne `writeMu` aus. Nur die abschließende Datenbankprüfung und
+  `InsertFeedback` liegen unter `writeMu`; unter dem Lock finden keine
+  Dateisystemzugriffe statt.
+- Unter `writeMu` wird das Suchergebnis unmittelbar erneut geladen und geprüft,
+  dass Such-ID, Ergebnis-ID, Pfad, Dokumentidentität und Revision unverändert
+  sind. Gespeichert wird anhand des erneut geladenen Datensatzes; bei
+  Abweichung wird nichts gespeichert. Ein während der Dateiprüfung entferntes
+  Suchergebnis (z. B. durch Retention) führt zum bestehenden Fehler und nicht
+  zu einer Speicherung.
+- Deterministische Tests in `internal/feedback/feedback_test.go` decken ab:
+  erfolgreiches Feedback, geändertes/gelöschtes Dokument, Fehler der
+  Revisionsprüfung, Entfernen des Suchergebnisses zwischen den beiden
+  Datenbankprüfungen (über Retention), blockierender `RevisionChecker` mit
+  gleichzeitig abschließendem zweitem Feedback-Aufruf, genau eine Speicherung
+  je Aufruf nach Freigabe sowie Revalidierung der Ergebnisidentität. Der
+  bestehende Parallelitätstest prüft weiterhin eindeutige Ereignis-IDs.
+- Öffentliche API, Fehlercodes, SQLite-Schema, Score-Berechnung und Ranking
+  bleiben unverändert. Keine Vergrößerung des Mutex-Geltungsbereichs.
+  Die damals noch offene Retention-Konkurrenz zwischen abschließender Prüfung
+  und Insert wurde im folgenden Auftrag durch ein atomares bedingtes Insert
+  in SQLite behoben.
+
+### Auftrag – `AddFeedback`: atomare Speicherung gegenüber der Suchhistorien-Retention
+
+- `storage.DB.InsertFeedback` (`internal/storage/storage.go`) speichert
+  Feedback über ein einzelnes bedingtes
+  `INSERT ... SELECT ... RETURNING` aus `search_results`. Eingefügt wird nur,
+  wenn der Datensatz mit `search_id`, `result_id`, `path`, `document_id` und
+  `revision` (Inhalts-Hash) übereinstimmt. SQLite führt Prüfung und Einfügen
+  atomar aus; der Go-Mutex `writeMu` ist nicht mehr die Grundlage der
+  Absicherung gegenüber Retention und wirkt ohnehin nicht prozessübergreifend.
+- Die Reihenfolge ist damit eindeutig: Erfolgt die Feedback-Speicherung zuerst,
+  bleibt die referenzierte Suche gemäß Retention erhalten. Entfernt Retention
+  die Suche zuerst, wird kein Feedback gespeichert. Das bedingte Insert liefert
+  dann keinen Foreign-Key-Fehler, sondern einen spezifischen Fehler:
+  `ErrSearchNotFound`, `ErrResultNotFound`, `ErrResultMismatch` oder der neue
+  `ErrResultIdentityMismatch`, wenn das Ergebnis zwar existiert, aber Pfad,
+  Dokument-ID oder Revision abweichen. Tatsächliche SQLite-Fehler (z. B.
+  `CHECK`-Constraint oder geschlossene Datenbank) bleiben davon
+  unterscheidbar.
+- `feedback.Service.AddFeedback` (`internal/feedback/feedback.go`) lädt das
+  Suchergebnis und führt die Dateirevisionsprüfung weiterhin außerhalb von
+  `writeMu` aus. Unter `writeMu` folgt nur noch `InsertFeedback`; eine
+  explizite zweite Datenbankprüfung ist durch das atomare Insert ersetzt. Die
+  bestehenden fachlichen Fehler bleiben erhalten:
+  `ErrUnknownSearch`, `ErrUnknownResult`, `ErrResultMismatch` und für
+  `ErrResultIdentityMismatch` `ErrDocumentChanged`; andere Fehler werden
+  unverändert weitergereicht. Öffentliche MCP-/Feedback-APIs, Fehlercodes,
+  SQLite-Schema, Score-Formel, Ranking und Retention-Dauer bleiben unverändert.
+- Deterministische Tests: `internal/storage/storage_test.go` prüft mit zwei
+  unabhängig geöffneten Storage-Handles auf dieselbe Datei Feedback vor
+  Retention (Suche bleibt erhalten), Retention vor Feedback (kein Ereignis,
+  spezifischer Fehler, kein Foreign-Key-Text), abweichende Pfade/Dokument-IDs/
+  Revisionen, tatsächliche Datenbankfehler sowie parallele Zugriffe beider
+  Handles. `internal/feedback/feedback_test.go` prüft Entfernen durch Retention
+  über eine zweite Verbindung während der Dateirevisionsprüfung, die
+  Fehlerabbildung und weiterhin parallele Aufrufe mit einem Ereignis je
+  Aufruf; die bestehenden Tests für fehlende und geänderte Vault-Dokumente
+  bleiben unverändert.
+
+### Auftrag – `RecordSearch`: Speicherung und Retention getrennt behandeln
+
+- `storage.DB.RecordSearch` (`internal/storage/storage.go`) speichert Suche
+  und Suchergebnisse weiterhin in einer Transaktion. Ein Fehler vor oder beim
+  Commit wird als Fehler zurückgegeben, hinterlässt keine teilweise
+  gespeicherten Daten und führt die Retention nicht aus. Erst nach
+  erfolgreichem Commit läuft `PruneSearchHistory`. Scheitert diese Retention,
+  bleibt die Suche vollständig gespeichert; der Fehler wird getrennt im neuen
+  `storage.RecordSearchResult.RetentionError` gemeldet und nicht als Fehler
+  von `RecordSearch` zurückgegeben. Es gibt keine zweite Speicherung und keine
+  automatischen Wiederholungen. Aufbewahrungsdauer (30 Tage), maximale
+  Historiengröße (5000), Schutz referenzierter Suchen und SQLite-Schema bleiben
+  unverändert.
+- `feedback.Service.RecordSearch` (`internal/feedback/feedback.go`) gibt das
+  getrennte Ergebnis als `feedback.RecordSearchResult` zurück. Die MCP-Schicht
+  (`internal/mcp/search_tools.go`) protokolliert einen Retention-Fehler als
+  Warnung (`cannot prune search history`), behandelt ihn nicht als
+  Speicherfehler der Suche und markiert den SQLite-Speicher dadurch nicht als
+  nicht verfügbar; `vault_search` liefert weiterhin seine Suchergebnisse.
+  Fehler der Suchspeicherung selbst werden wie bisher protokolliert und als
+  Storage-Ausfall gewertet. Öffentliche MCP-Tool-API, Fehlercodes und
+  Ausgabeformat bleiben unverändert.
+- Deterministische Tests ohne zeitbasierte Sleeps: Die Retention wird gezielt
+  über einen SQLite-`BEFORE DELETE`-Trigger auf `searches` zum Fehlschlagen
+  gebracht. `internal/storage/storage_test.go` prüft getrennte Meldung samt
+  vollständig erhaltener Suche und aller Ergebnisse, keine doppelte oder
+  teilweise Speicherung, keinen Prune bei fehlgeschlagener Speicherung sowie
+  erfolgreiche Retention mit Pruned-Anzahl und unveränderten Standardgrenzen.
+  `internal/feedback/feedback_test.go` prüft das getrennte Ergebnis und die
+  weitere Nutzbarkeit der gespeicherten Suche; `internal/mcp/search_tools_test.go`
+  prüft erfolgreiche Suche trotz Retention-Fehler, die Warnungsprotokollierung,
+  den weiterhin verfügbaren Storage-Status und anschließendes Feedback.
+- Verifikation: `go test -count=1 ./...`, `go vet ./...`, `gofmt -l .` und
+  `git diff --check` ohne Befund.
+
+### Auftrag – Windows-Testflakiness: Vault-Ausfalltests stabilisieren
+
+- Ursache: Der Availability-Monitor prüft den Vault alle 25 ms in den Tests
+  (Produktionsvorgabe 30 s). `checkReadableDir` und `stableFileInfo` öffneten
+  das Vault-Verzeichnis unter Windows per `os.Open`; Go öffnet Handles dort
+  ohne `FILE_SHARE_DELETE`. Solange ein solches Probe-Handle offen war, konnten
+  `os.Remove` beziehungsweise `os.Rename` des Platzhalterverzeichnisses
+  sporadisch mit „The process cannot access the file because it is being used
+  by another process“ scheitern.
+- Gezielte Behebung nur für Windows: Die neue plattformspezifische Funktion
+  `openDirectoryForProbe` (`internal/filesystem/dir_probe_windows.go`) öffnet
+  ein Verzeichnis per `CreateFile` mit `FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE`,
+  `FILE_FLAG_BACKUP_SEMANTICS` und Langpfadbehandlung. `checkReadableDir` und
+  `stableFileInfo` verwenden sie und schließen das Handle weiterhin sofort.
+  Auf Unix bleibt `os.Open` unverändert (`dir_probe_other.go`). Das fachliche
+  Availability-Verhalten, die Wurzelidentitätsprüfung und alle Status- und
+  Fehlerantworten bleiben unverändert; Probe-Handles blockieren nur unter
+  Windows keine Löschung oder Umbenennung mehr.
+- Test-Lebenszyklus: `startMonitor` meldet über ein internes Done-Signal das
+  Ende der Monitor-Goroutine. Die MCP-Fixtures warten nach dem Context-Abbruch
+  auf dieses Ende, bevor sie Storage schließen oder temporäre Verzeichnisse
+  aufräumen; die HTTP- und die Availability-Fixture nutzen dafür denselben
+  Server-Aufbau wie die übrigen Tests. Der STDIO-Test wartet bereits auf das
+  definierte Prozessende. Es gibt keine zusätzlichen Sleeps, Timeouts,
+  Wiederholungsversuche oder abgeschwächten Testaussagen.
+- Tests: `internal/filesystem/dir_probe_windows_test.go` prüft deterministisch,
+  dass ein offenes Probe-Handle das Entfernen des Verzeichnisses nicht
+  blockiert. Die bisher sporadisch fehlerhaften Tests wurden unter Windows
+  einzeln mit `-count=100` (`TestStdioSubprocessVaultOutageAndRecovery`,
+  `TestHTTPHealthAndConcurrentClientsDuringVaultOutage`) und gemeinsam mit
+  `-count=50` fehlerfrei ausgeführt, ebenso der neue Windows-Probentest.
+- Verifikation: `go test -count=1 ./...`, `go vet ./...`, `gofmt -l .` und
+  `git diff --check` ohne Befund.
+
 ## Schnittstellen- und Datenbankänderungen im Überblick
 
 ### CLI
@@ -377,6 +562,12 @@ wird über seinen stabilen Namen identifiziert.
   `too_many_entries`, `operation_failed`, `internal_error`, `VAULT_UNAVAILABLE`,
   `invalid_feedback`, `unknown_search`, `unknown_result`, `result_mismatch`,
   `document_changed`, `document_missing`, `storage_error`.
+- Ausgabe von `vault_feedback`: `score_after` ist nullable; bei
+  fehlgeschlagener Score-Abfrage erscheint zusätzlich die maschinenlesbare
+  Kennung `score_error` (`storage_error`), während das Feedback gespeichert
+  bleibt und der Aufruf kein Fehlerergebnis ist. `score_after: null` ohne
+  `score_error` bedeutet, dass kein gültiger Score existiert (z. B. nur
+  neutrale Bewertungen).
 
 ### SQLite-Schema
 
@@ -405,7 +596,10 @@ Suchvorgänge und Feedback nie löschen. Suchbegriffe max. 2048 Bytes.
   Go-Standardmitteln nicht vollständig geschlossen.
 - **Keine prozessübergreifende Dateisperre:** Revisionen erkennen fremde
   Änderungen nur, wenn der Aufrufer `expect_revision` setzt; ohne Revision kann
-  eine zwischenzeitlich geänderte Datei überschrieben werden.
+  eine zwischenzeitlich geänderte Datei überschrieben werden. Mit
+  `expect_revision` wird die Revision vor dem Schreiben und erneut unmittelbar
+  vor dem Umbenennen geprüft; ein kleines Restfenster zwischen letzter Prüfung
+  und Umbenennen bleibt bestehen.
 - Binär-Erkennung ist heuristisch (NUL-Bytes/UTF-8); eine Binärdatei, die
   zufällig gültiges UTF-8 ohne NUL-Bytes ist, wird als Text behandelt.
 - Dateisystem-Systemaufrufe sind nicht timeout-fähig; bei hart hängendem NAS

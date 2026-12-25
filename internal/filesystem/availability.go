@@ -368,7 +368,7 @@ func (v *Vault) updateIdentity(identity *rootIdentity) {
 }
 
 func checkReadableDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := openDirectoryForProbe(dir)
 	if err != nil {
 		return err
 	}

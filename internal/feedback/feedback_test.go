@@ -1,6 +1,7 @@
 package feedback
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"obsidian-mcp/internal/filesystem"
 	"obsidian-mcp/internal/search"
@@ -20,6 +22,7 @@ type harness struct {
 	t     *testing.T
 	root  string
 	vault *filesystem.Vault
+	store *storage.DB
 	svc   *Service
 }
 
@@ -35,7 +38,43 @@ func newHarness(t *testing.T) *harness {
 		t.Fatalf("storage.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	return &harness{t: t, root: root, vault: vault, svc: New(store)}
+	return &harness{t: t, root: root, vault: vault, store: store, svc: New(store)}
+}
+
+// installRetentionFailure creates a deterministic SQLite trigger that aborts
+// deleting an old unreferenced search. The retention pass after a committed
+// RecordSearch therefore fails without relying on timing or random errors.
+func installRetentionFailure(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite connection: %v", err)
+	}
+	defer db.Close()
+	old := time.Now().UTC().Add(-storage.DefaultSearchRetention - time.Hour).UnixNano()
+	if _, err := db.Exec(
+		`INSERT INTO searches (search_id, query, mode, folder, created_at) VALUES ('old-retention-target', 'old', 'and', '', ?)`,
+		old,
+	); err != nil {
+		t.Fatalf("seed old search for retention failure: %v", err)
+	}
+	if _, err := db.Exec(`
+WITH digits(v) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
+nums(n) AS (
+	SELECT 1 + d0.v + 10*d1.v + 100*d2.v + 1000*d3.v
+	FROM digits AS d0, digits AS d1, digits AS d2, digits AS d3
+)
+INSERT INTO searches (search_id, query, mode, folder, created_at)
+SELECT printf('newer-%05d', n), 'seed', 'and', '', ?
+FROM nums
+WHERE n <= ?`, time.Now().UTC().UnixNano(), storage.DefaultSearchHistoryKeep); err != nil {
+		t.Fatalf("seed newer searches for retention failure: %v", err)
+	}
+	if _, err := db.Exec(
+		`CREATE TRIGGER reject_search_delete BEFORE DELETE ON searches BEGIN SELECT RAISE(ABORT, 'injected retention failure'); END`,
+	); err != nil {
+		t.Fatalf("create retention failure trigger: %v", err)
+	}
 }
 
 func (h *harness) write(rel, content string) {
@@ -73,7 +112,7 @@ func (h *harness) searchAndRecord(query string) *search.Response {
 	if err != nil {
 		h.t.Fatalf("search.Search: %v", err)
 	}
-	if err := h.svc.RecordSearch(resp); err != nil {
+	if _, err := h.svc.RecordSearch(resp); err != nil {
 		h.t.Fatalf("RecordSearch: %v", err)
 	}
 	return resp
@@ -348,6 +387,43 @@ func resultIDByPath(resp *search.Response, path string) string {
 	return ""
 }
 
+func TestRecordSearchSeparatesStorageFromRetentionFailure(t *testing.T) {
+	h := newHarness(t)
+	h.write("notes/a.md", "# A\n\nGemeinsamer Begriff\n")
+	h.write("notes/b.md", "# B\n\nGemeinsamer Begriff\n")
+	installRetentionFailure(t, h.store.Path())
+
+	resp, err := search.Search(h.vault, search.Options{Query: "Gemeinsamer"})
+	if err != nil {
+		t.Fatalf("search.Search: %v", err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("search results = %v, want 2 documents", pathsOf(resp))
+	}
+
+	outcome, err := h.svc.RecordSearch(resp)
+	if err != nil {
+		t.Fatalf("RecordSearch returned a storage error for a committed search: %v", err)
+	}
+	if outcome.RetentionError == nil || !strings.Contains(outcome.RetentionError.Error(), "injected retention failure") {
+		t.Fatalf("RetentionError = %v, want injected retention failure", outcome.RetentionError)
+	}
+	for _, r := range resp.Results {
+		got, err := h.store.LookupSearchResult(resp.SearchID, r.ID)
+		if err != nil {
+			t.Errorf("LookupSearchResult(%s): %v", r.ID, err)
+			continue
+		}
+		if got.Path != r.Path || got.Revision != r.Revision {
+			t.Errorf("stored result %s = %+v, want path %q revision %q", r.ID, got, r.Path, r.Revision)
+		}
+	}
+	// The stored search remains usable for feedback even though retention failed.
+	if _, err := h.rate(resp, "notes/a.md", RatingUseful, ""); err != nil {
+		t.Errorf("AddFeedback after retention failure: %v", err)
+	}
+}
+
 func TestFeedbackRejectsMissingAndChangedDocuments(t *testing.T) {
 	h := newHarness(t)
 	h.write("notes/changed.md", "# Changed\n\nGemeinsamer Begriff\n")
@@ -370,6 +446,193 @@ func TestFeedbackRejectsMissingAndChangedDocuments(t *testing.T) {
 	}
 	if history, _ := h.svc.HistoryForDocument("notes/gone.md"); len(history) != 0 {
 		t.Errorf("feedback for deleted document was stored: %+v", history)
+	}
+}
+
+func TestAddFeedbackRevisionCheckErrorStoresNothing(t *testing.T) {
+	h := newHarness(t)
+	h.write("notes/a.md", "# A\n\nGemeinsamer Begriff\n")
+	resp := h.searchAndRecord("Gemeinsamer")
+
+	checkErr := errors.New("injected revision check failure")
+	_, err := h.svc.AddFeedback(FeedbackRequest{
+		SearchID: resp.SearchID,
+		ResultID: resultIDByPath(resp, "notes/a.md"),
+		Rating:   RatingUseful,
+	}, func(string) (string, bool, error) {
+		return "", false, checkErr
+	})
+	if !errors.Is(err, checkErr) {
+		t.Errorf("AddFeedback error = %v, want %v", err, checkErr)
+	}
+	if history, err := h.svc.HistoryForDocument("notes/a.md"); err != nil || len(history) != 0 {
+		t.Errorf("feedback after revision check error = %+v, %v; want none", history, err)
+	}
+}
+
+func TestAddFeedbackRejectsSearchResultRemovedAfterFirstLookup(t *testing.T) {
+	h := newHarness(t)
+	h.write("notes/a.md", "# A\n\nGemeinsamer Begriff\n")
+	resp := h.searchAndRecord("Gemeinsamer")
+	resultID := resultIDByPath(resp, "notes/a.md")
+
+	secondStore, err := storage.Open(h.svc.store.Path())
+	if err != nil {
+		t.Fatalf("open second storage handle: %v", err)
+	}
+	t.Cleanup(func() { _ = secondStore.Close() })
+
+	// A newer search makes the target search the oldest one so deterministic
+	// count-based retention on an independent connection removes it while the
+	// revision check is running.
+	if _, err := secondStore.RecordSearch(storage.SearchRecord{
+		SearchID:  "newer-search",
+		Query:     "Gemeinsamer",
+		Mode:      "and",
+		CreatedAt: time.Now().UTC().Add(time.Hour),
+	}, nil); err != nil {
+		t.Fatalf("RecordSearch newer search: %v", err)
+	}
+
+	pruned := int64(0)
+	check := func(path string) (string, bool, error) {
+		n, err := secondStore.PruneSearchHistory(0, 1)
+		if err != nil {
+			return "", false, err
+		}
+		pruned = n
+		return h.checker(path)
+	}
+	_, err = h.svc.AddFeedback(FeedbackRequest{
+		SearchID: resp.SearchID,
+		ResultID: resultID,
+		Rating:   RatingUseful,
+	}, check)
+	if !errors.Is(err, ErrUnknownSearch) {
+		t.Errorf("AddFeedback error after search was pruned = %v, want ErrUnknownSearch", err)
+	}
+	if pruned != 1 {
+		t.Errorf("pruned searches = %d, want 1", pruned)
+	}
+	if history, err := h.svc.HistoryForDocument("notes/a.md"); err != nil || len(history) != 0 {
+		t.Errorf("feedback for pruned search result = %+v, %v; want none", history, err)
+	}
+}
+
+func TestAddFeedbackRevisionCheckRunsOutsideWriteMu(t *testing.T) {
+	h := newHarness(t)
+	h.write("notes/a.md", "# A\n\nGemeinsamer Begriff\n")
+	resp := h.searchAndRecord("Gemeinsamer")
+	req := FeedbackRequest{
+		SearchID: resp.SearchID,
+		ResultID: resultIDByPath(resp, "notes/a.md"),
+		Rating:   RatingUseful,
+	}
+
+	type outcome struct {
+		fb  Feedback
+		err error
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseFirst) })
+	}
+	defer release()
+
+	firstDone := make(chan outcome, 1)
+	go func() {
+		fb, err := h.svc.AddFeedback(req, func(path string) (string, bool, error) {
+			close(firstStarted)
+			<-releaseFirst
+			return h.checker(path)
+		})
+		firstDone <- outcome{fb: fb, err: err}
+	}()
+
+	// The channels prove concurrency; the timeouts are only deadlock guards
+	// so a regression fails instead of hanging the test binary.
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first AddFeedback did not reach its revision check")
+	}
+
+	secondDone := make(chan outcome, 1)
+	go func() {
+		fb, err := h.svc.AddFeedback(req, h.checker)
+		secondDone <- outcome{fb: fb, err: err}
+	}()
+
+	var second outcome
+	select {
+	case second = <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second AddFeedback blocked while first revision check was in progress")
+	}
+	if second.err != nil || second.fb.ID <= 0 {
+		t.Fatalf("second AddFeedback = %+v, %v", second.fb, second.err)
+	}
+	if history, err := h.svc.HistoryForDocument("notes/a.md"); err != nil || len(history) != 1 {
+		t.Fatalf("history while first check blocked = %+v, %v; want the second event only", history, err)
+	}
+
+	release()
+	var first outcome
+	select {
+	case first = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first AddFeedback did not finish after its revision check was released")
+	}
+	if first.err != nil || first.fb.ID <= 0 {
+		t.Fatalf("first AddFeedback = %+v, %v", first.fb, first.err)
+	}
+	if first.fb.ID == second.fb.ID {
+		t.Errorf("first and second feedback share ID %d", first.fb.ID)
+	}
+
+	history, err := h.svc.HistoryForDocument("notes/a.md")
+	if err != nil {
+		t.Fatalf("HistoryForDocument: %v", err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("history length after releasing first check = %d, want 2 (each call stored once)", len(history))
+	}
+	seen := map[int64]bool{}
+	for _, fb := range history {
+		if seen[fb.ID] {
+			t.Errorf("duplicate feedback event ID %d", fb.ID)
+		}
+		seen[fb.ID] = true
+	}
+	if !seen[first.fb.ID] || !seen[second.fb.ID] {
+		t.Errorf("stored event IDs = %v, want first %d and second %d", seen, first.fb.ID, second.fb.ID)
+	}
+}
+
+func TestFeedbackStorageErrorMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		in   error
+		want error
+	}{
+		{"search missing", storage.ErrSearchNotFound, ErrUnknownSearch},
+		{"result missing", storage.ErrResultNotFound, ErrUnknownResult},
+		{"result mismatch", storage.ErrResultMismatch, ErrResultMismatch},
+		{"result identity mismatch", storage.ErrResultIdentityMismatch, ErrDocumentChanged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := mapFeedbackStorageError(tc.in); !errors.Is(err, tc.want) {
+				t.Errorf("mapFeedbackStorageError(%v) = %v, want %v", tc.in, err, tc.want)
+			}
+		})
+	}
+	actual := errors.New("database is closed")
+	if err := mapFeedbackStorageError(actual); !errors.Is(err, actual) {
+		t.Errorf("mapFeedbackStorageError(actual) = %v, want unchanged %v", err, actual)
 	}
 }
 

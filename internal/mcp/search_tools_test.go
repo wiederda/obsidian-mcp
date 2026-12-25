@@ -1,6 +1,8 @@
 package mcp
 
 import (
+	"bytes"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -226,6 +228,32 @@ func TestVaultSearchInvalidInput(t *testing.T) {
 	out := decodeStructured[search.Response](t, f.callOK("vault_search", map[string]any{"query": "Gemeinsamer"}))
 	if len(out.Results) != 3 {
 		t.Errorf("search after invalid calls returned %d results, want 3", len(out.Results))
+	}
+}
+
+func TestVaultSearchRetentionFailureKeepsResultsAndStorageAvailable(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	f := newFixtureWithSetupAndLogger(t, 0, nil, logger)
+	f.write("notes/a.md", "# A\n\nGemeinsamer Begriff\n")
+	f.write("notes/b.md", "# B\n\nGemeinsamer Begriff\n")
+	installRetentionFailure(t, f.store.Path())
+
+	out := decodeStructured[search.Response](t, f.callOK("vault_search", map[string]any{"query": "Gemeinsamer"}))
+	if len(out.Results) != 2 || out.SearchID == "" {
+		t.Fatalf("search after retention failure = %+v, want two results with search_id", out)
+	}
+	if got := logs.String(); !strings.Contains(got, "cannot prune search history") || !strings.Contains(got, "injected retention failure") {
+		t.Errorf("retention failure was not logged as a warning: %q", got)
+	}
+	st := mustStatus(t, f.session)
+	if st.Status != statusOK || st.Components.Storage != componentAvailable {
+		t.Errorf("status after retention failure = %+v, want ok with storage available", st)
+	}
+	// The stored search remains usable for feedback after the retention warning.
+	fb := decodeStructured[feedbackOutput](t, f.callOK("vault_feedback", feedbackArgs(out.SearchID, resultByPath(t, out, "notes/a.md"), "useful", "")))
+	if fb.FeedbackID <= 0 {
+		t.Errorf("feedback after retention failure = %+v, want stored event", fb)
 	}
 }
 

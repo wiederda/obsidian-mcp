@@ -827,6 +827,195 @@ func TestExternalModificationCausesConflict(t *testing.T) {
 	}
 }
 
+type revisionWriteCase struct {
+	name string
+	run  func(f *fixture, rev string, afterTempWrite func() error) (Entry, error)
+	want string
+}
+
+func revisionWriteCases() []revisionWriteCase {
+	return []revisionWriteCase{
+		{
+			name: "update",
+			run: func(f *fixture, rev string, afterTempWrite func() error) (Entry, error) {
+				return f.v.update("note.md", []byte("version 1b"), UpdateOptions{ExpectRevision: rev}, afterTempWrite)
+			},
+			want: "version 1b",
+		},
+		{
+			name: "append",
+			run: func(f *fixture, rev string, afterTempWrite func() error) (Entry, error) {
+				return f.v.appendContent("note.md", []byte("+1"), AppendOptions{ExpectRevision: rev}, afterTempWrite)
+			},
+			want: "version 1+1",
+		},
+	}
+}
+
+func assertNoTemporaryFiles(t *testing.T, f *fixture) {
+	t.Helper()
+	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(d.Name(), ".obsidian-mcp-") && strings.HasSuffix(d.Name(), ".tmp") {
+			t.Errorf("temporary file left behind: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk vault: %v", err)
+	}
+}
+
+func TestExpectRevisionAcceptsCurrentRevision(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			res, err := f.v.Read("note.md", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := op.run(f, res.Revision, nil); err != nil {
+				t.Fatalf("%s with current revision: %v", op.name, err)
+			}
+			if got := f.read("note.md"); got != op.want {
+				t.Errorf("content = %q, want %q", got, op.want)
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
+func TestExpectRevisionDetectsExternalChangeBeforeFirstCheck(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			res, err := f.v.Read("note.md", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(f.abs("note.md"), []byte("version 2"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := op.run(f, res.Revision, nil); !errors.Is(err, ErrConflict) {
+				t.Errorf("%s after external change = %v, want ErrConflict", op.name, err)
+			}
+			if got := f.read("note.md"); got != "version 2" {
+				t.Errorf("external content was overwritten: %q", got)
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
+func TestExpectRevisionRechecksBeforeRename(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			res, err := f.v.Read("note.md", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			_, err = op.run(f, res.Revision, func() error {
+				called = true
+				return os.WriteFile(f.abs("note.md"), []byte("version 2"), 0o644)
+			})
+			if !called {
+				t.Fatal("external modification point was not reached")
+			}
+			if !errors.Is(err, ErrConflict) {
+				t.Errorf("%s after external change between checks = %v, want ErrConflict", op.name, err)
+			}
+			if got := f.read("note.md"); got != "version 2" {
+				t.Errorf("external content was overwritten: %q", got)
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
+func TestExpectRevisionAbortsOnExternalDeletion(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			res, err := f.v.Read("note.md", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = op.run(f, res.Revision, func() error {
+				return os.Remove(f.abs("note.md"))
+			})
+			if !errors.Is(err, ErrNotFound) {
+				t.Errorf("%s after external deletion = %v, want ErrNotFound", op.name, err)
+			}
+			if f.exists("note.md") {
+				t.Errorf("deleted file was recreated: %q", f.read("note.md"))
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
+func TestExpectRevisionAbortsOnExternalReplacement(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			res, err := f.v.Read("note.md", ReadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = op.run(f, res.Revision, func() error {
+				if err := os.Remove(f.abs("note.md")); err != nil {
+					return err
+				}
+				return os.Mkdir(f.abs("note.md"), 0o755)
+			})
+			if err == nil {
+				t.Errorf("%s over externally replaced path succeeded", op.name)
+			}
+			info, statErr := os.Stat(f.abs("note.md"))
+			if statErr != nil {
+				t.Fatalf("replaced path disappeared: %v", statErr)
+			}
+			if !info.IsDir() {
+				t.Errorf("replaced directory was overwritten by a regular file")
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
+func TestWritesWithoutExpectRevisionKeepBehavior(t *testing.T) {
+	for _, op := range revisionWriteCases() {
+		t.Run(op.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("note.md", "version 1")
+			called := false
+			_, err := op.run(f, "", func() error {
+				called = true
+				return os.WriteFile(f.abs("note.md"), []byte("version 2"), 0o644)
+			})
+			if !called {
+				t.Fatal("external modification point was not reached")
+			}
+			if err != nil {
+				t.Fatalf("%s without ExpectRevision: %v", op.name, err)
+			}
+			if got := f.read("note.md"); got != op.want {
+				t.Errorf("content = %q, want previous overwrite behavior %q", got, op.want)
+			}
+			assertNoTemporaryFiles(t, f)
+		})
+	}
+}
+
 func TestListAndTreeShowAttachments(t *testing.T) {
 	f := newFixture(t)
 	f.write("attachments/diagram.pdf", "%PDF-1.7\x00binary")

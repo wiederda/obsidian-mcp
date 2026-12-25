@@ -254,7 +254,7 @@ func (v *Vault) Create(rel string, content []byte, opts CreateOptions) (Entry, e
 		if err := requireWritable(t.info, t.rel); err != nil {
 			return Entry{}, err
 		}
-		if err := writeFileAtomicAnchored(root, targetRel, content, t.info.Mode().Perm()); err != nil {
+		if err := writeFileAtomicAnchored(root, targetRel, content, t.info.Mode().Perm(), nil); err != nil {
 			return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
 		}
 		return v.statEntry(t.rel)
@@ -310,8 +310,14 @@ func (v *Vault) Create(rel string, content []byte, opts CreateOptions) (Entry, e
 
 // Update replaces the complete content of an existing text file. The write is
 // atomic where the file system supports it: content is written to a temporary
-// file in the same directory and then renamed over the target.
+// file in the same directory and then renamed over the target. With
+// ExpectRevision the revision is additionally checked again immediately
+// before the rename to narrow the window for external modifications.
 func (v *Vault) Update(rel string, content []byte, opts UpdateOptions) (Entry, error) {
+	return v.update(rel, content, opts, nil)
+}
+
+func (v *Vault) update(rel string, content []byte, opts UpdateOptions, afterTempWrite func() error) (Entry, error) {
 	if err := checkText(content); err != nil {
 		return Entry{}, fmt.Errorf("content for %q: %w", rel, err)
 	}
@@ -346,8 +352,9 @@ func (v *Vault) Update(rel string, content []byte, opts UpdateOptions) (Entry, e
 	if opts.ExpectRevision != "" && revisionOf(current) != opts.ExpectRevision {
 		return Entry{}, fmt.Errorf("%w: %s", ErrConflict, displayPath(t.rel))
 	}
-	if err := writeFileAtomicAnchored(root, anchored, content, info.Mode().Perm()); err != nil {
-		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
+	beforeRename := revisionCheckCallback(root, anchored, opts.ExpectRevision, afterTempWrite)
+	if err := writeFileAtomicAnchored(root, anchored, content, info.Mode().Perm(), beforeRename); err != nil {
+		return Entry{}, writeOperationError(t.rel, err)
 	}
 	return v.statEntry(t.rel)
 }
@@ -355,6 +362,10 @@ func (v *Vault) Update(rel string, content []byte, opts UpdateOptions) (Entry, e
 // Append adds text to an existing text file. The existing content is
 // preserved byte for byte; no newline is inserted unless EnsureNewline is set.
 func (v *Vault) Append(rel string, content []byte, opts AppendOptions) (Entry, error) {
+	return v.appendContent(rel, content, opts, nil)
+}
+
+func (v *Vault) appendContent(rel string, content []byte, opts AppendOptions, afterTempWrite func() error) (Entry, error) {
 	if err := checkText(content); err != nil {
 		return Entry{}, fmt.Errorf("content for %q: %w", rel, err)
 	}
@@ -397,8 +408,9 @@ func (v *Vault) Append(rel string, content []byte, opts AppendOptions) (Entry, e
 	}
 	merged = append(merged, content...)
 
-	if err := writeFileAtomicAnchored(root, anchored, merged, info.Mode().Perm()); err != nil {
-		return Entry{}, fmt.Errorf("cannot write %q: %w", displayPath(t.rel), wrapRootError(err))
+	beforeRename := revisionCheckCallback(root, anchored, opts.ExpectRevision, afterTempWrite)
+	if err := writeFileAtomicAnchored(root, anchored, merged, info.Mode().Perm(), beforeRename); err != nil {
+		return Entry{}, writeOperationError(t.rel, err)
 	}
 	return v.statEntry(t.rel)
 }
@@ -678,11 +690,82 @@ func readAllLimit(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// revisionCheckCallback builds the check that runs after the temporary file
+// has been closed and before it is renamed over the target. afterTempWrite is
+// an internal seam for deterministic tests; production callers pass nil. When
+// ExpectRevision is set the current content revision is compared again to
+// narrow the window in which an external modification could be overwritten.
+func revisionCheckCallback(root *os.Root, anchored, expectRevision string, afterTempWrite func() error) func() error {
+	if expectRevision == "" && afterTempWrite == nil {
+		return nil
+	}
+	return func() error {
+		if afterTempWrite != nil {
+			if err := afterTempWrite(); err != nil {
+				return err
+			}
+		}
+		if expectRevision == "" {
+			return nil
+		}
+		return checkRevisionAnchored(root, anchored, expectRevision)
+	}
+}
+
+// checkRevisionAnchored re-reads the file at rel through root and compares its
+// SHA-256 revision with expected. A missing file is reported as ErrNotFound, a
+// deleted or replaced file therefore aborts the write instead of being
+// recreated. Other read errors abort as well.
+func checkRevisionAnchored(root *os.Root, rel, expected string) error {
+	f, err := root.Open(rel)
+	if err != nil {
+		err = wrapRootError(err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("cannot inspect file: %w", err)
+	}
+	if err := requireRegular(info); err != nil {
+		return err
+	}
+	rev, err := hashReader(f)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if rev != expected {
+		return ErrConflict
+	}
+	return nil
+}
+
+func writeOperationError(rel string, err error) error {
+	if errors.Is(err, ErrConflict) {
+		return fmt.Errorf("%w: %s", ErrConflict, displayPath(rel))
+	}
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: %s", ErrNotFound, displayPath(rel))
+	}
+	return fmt.Errorf("cannot write %q: %w", displayPath(rel), wrapRootError(err))
+}
+
 // writeFileAtomicAnchored writes data to a temporary file below root, syncs
 // it and renames it over the target. Every path is opened relative to the
 // vault root handle, so a concurrently swapped symlink cannot redirect the
-// operation outside the vault.
-func writeFileAtomicAnchored(root *os.Root, targetRel string, data []byte, perm fs.FileMode) error {
+// operation outside the vault. If beforeRename is non-nil it is called after
+// the temporary file has been closed and before the target is replaced; an
+// error aborts the rename and removes the temporary file.
+func writeFileAtomicAnchored(root *os.Root, targetRel string, data []byte, perm fs.FileMode, beforeRename func() error) error {
 	dirRel := filepath.Dir(targetRel)
 	var lastErr error
 	for attempt := 0; attempt < 16; attempt++ {
@@ -718,6 +801,12 @@ func writeFileAtomicAnchored(root *os.Root, targetRel string, data []byte, perm 
 		if err := f.Close(); err != nil {
 			_ = root.Remove(tmpRel)
 			return err
+		}
+		if beforeRename != nil {
+			if err := beforeRename(); err != nil {
+				_ = root.Remove(tmpRel)
+				return err
+			}
 		}
 		if err := root.Rename(tmpRel, targetRel); err != nil {
 			_ = root.Remove(tmpRel)

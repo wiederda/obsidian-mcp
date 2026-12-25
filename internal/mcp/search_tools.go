@@ -118,11 +118,16 @@ func (t *tools) search(_ context.Context, _ *sdk.CallToolRequest, in searchInput
 
 	// Remember the search and its result identities so a later
 	// vault_feedback call can be validated server-side. A recording failure
-	// must not hide or fail the search results.
+	// must not hide or fail the search results. Once the search is stored, a
+	// later retention failure is only a diagnostic warning and does not make
+	// the search or the storage appear failed.
 	if t.feedback != nil {
-		if rerr := t.feedback.RecordSearch(resp); rerr != nil {
+		outcome, rerr := t.feedback.RecordSearch(resp)
+		if rerr != nil {
 			t.logger.Warn("cannot record search for feedback", "error", rerr)
 			t.recordStorageFailure(rerr)
+		} else if outcome.RetentionError != nil {
+			t.logger.Warn("cannot prune search history", "error", outcome.RetentionError)
 		}
 	}
 	return nil, resp, nil

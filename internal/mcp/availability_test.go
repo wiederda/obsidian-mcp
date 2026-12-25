@@ -40,11 +40,12 @@ func newAvailabilityFixture(t *testing.T, root string, interval time.Duration, c
 	fb := feedback.New(store)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	server := NewServer(vault, Options{
+	var serverTools *tools
+	server := newServer(vault, Options{
 		Feedback:        fb,
 		Context:         ctx,
 		MonitorInterval: interval,
-	})
+	}, func(t *tools) { serverTools = t })
 	serverTransport, clientTransport := sdk.NewInMemoryTransports()
 	done := make(chan error, 1)
 	go func() { done <- server.Run(ctx, serverTransport) }()
@@ -66,6 +67,7 @@ func newAvailabilityFixture(t *testing.T, root string, interval time.Duration, c
 		case <-time.After(5 * time.Second):
 			t.Errorf("server did not stop after session close")
 		}
+		waitForMonitorStop(t, serverTools)
 		if err := store.Close(); err != nil {
 			t.Errorf("store.Close: %v", err)
 		}
@@ -625,11 +627,12 @@ func newHTTPAvailabilityServer(t *testing.T, root string, interval time.Duration
 		t.Fatalf("storage.Open: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := NewServer(vault, Options{
+	var serverTools *tools
+	srv := newServer(vault, Options{
 		Feedback:        feedback.New(store),
 		Context:         ctx,
 		MonitorInterval: interval,
-	})
+	}, func(t *tools) { serverTools = t })
 	handler, err := NewHTTPHandler(srv, HTTPOptions{})
 	if err != nil {
 		cancel()
@@ -640,6 +643,7 @@ func newHTTPAvailabilityServer(t *testing.T, root string, interval time.Duration
 	h := &httpAvailabilityServer{root: root, vault: vault, store: store, ts: ts, cancel: cancel}
 	t.Cleanup(func() {
 		cancel()
+		waitForMonitorStop(t, serverTools)
 		ts.Close()
 		if err := store.Close(); err != nil {
 			t.Errorf("store.Close: %v", err)

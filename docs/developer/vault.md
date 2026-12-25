@@ -164,9 +164,21 @@ Plattformbesonderheiten:
   ursprüngliche Datei unverändert und die temporäre Datei wird entfernt.
   `Create` ohne `Overwrite` nutzt `O_EXCL`, um ein Überschreiben zu verhindern.
 - **Revisionen:** `Read`/`ExistingRevision` liefern eine SHA-256-Revision.
-  `Update`/`Append` mit `ExpectRevision` prüfen den aktuellen Inhalt und
-  liefern bei Abweichung `ErrConflict`, ohne zu schreiben. Damit werden
-  Änderungen durch andere Prozesse oder Bearbeiter erkannt.
+  `Update`/`Append` mit `ExpectRevision` prüfen den aktuellen Inhalt vor dem
+  Schreiben und erneut unmittelbar vor dem Umbenennen der temporären Datei.
+  Weicht der Inhalt jeweils ab, wird der Schreibvorgang mit `ErrConflict`
+  abgebrochen; die Zieldatei und ihr externer Inhalt bleiben unverändert, die
+  temporäre Datei wird entfernt. Ist die Datei zwischenzeitlich gelöscht oder
+  ersetzt (z. B. durch ein Verzeichnis), bricht der Schreibvorgang ebenfalls ab
+  (`ErrNotFound` bzw. passender Dateifehler), ohne sie wiederherzustellen;
+  Fehler beim erneuten Lesen führen zum Abbruch. Dadurch werden Änderungen
+  durch andere Prozesse oder Bearbeiter mit hoher Wahrscheinlichkeit erkannt.
+  Zwischen der abschließenden Revisionsprüfung und dem Umbenennen bleibt ein
+  kleines Restrisiko, weil eine portable atomare Compare-and-Swap-Operation
+  für Dateiinhalt und Umbenennen mit den normalen Go-Dateisystem-APIs nicht
+  verfügbar ist; ein garantierter Schutz gegen sämtliche externen
+  Schreibzugriffe wird nicht zugesagt. Ohne `ExpectRevision` bleibt das
+  bisherige Verhalten ohne zweite Prüfung bestehen.
 - **Innerhalb des Prozesses** serialisiert ein Mutex alle Schreiboperationen
   (`Create`, `Update`, `Append`, `Move`, `Delete`). Gleichzeitige `Append`s
   verlieren dadurch keine Daten.
@@ -244,7 +256,11 @@ prüfbar:
   plattformübergreifend.
 - **Keine prozessübergreifende Dateisperre:** Revisionen erkennen fremde
   Änderungen nur, wenn der Aufrufer `ExpectRevision` setzt. Ein Aufruf ohne
-  Revision überschreibt eine zwischenzeitlich geänderte Datei.
+  Revision überschreibt eine zwischenzeitlich geänderte Datei. Mit
+  `ExpectRevision` wird die Revision vor dem Schreiben und erneut unmittelbar
+  vor dem Umbenennen geprüft; zwischen letzter Prüfung und Umbenennen bleibt
+  ein kleines Restfenster, das mit den verfügbaren Go-Dateisystem-APIs nicht
+  atomar geschlossen werden kann.
 - **Keine Rechteprüfung:** Die API prüft keine Benutzerrechte oder ACLs und
   keine Virenscanner-/Cloud-Sperren. Zugriffsfehler des Betriebssystems werden
   weitergereicht.
@@ -264,9 +280,11 @@ prüfbar:
 Die Tests unter `internal/filesystem` decken ab:
 
 - `operations_test.go`: Open, List, Tree, Read, Create, Update, Append, Move,
-  Delete, Exists, Revisionskonflikte, paralleles Appending,
-  schreibgeschützte Dateien, unlesbare Dateien, nicht beschreibbare
-  Verzeichnisse, keine zurückbleibenden temporären Dateien.
+  Delete, Exists, Revisionskonflikte (einschließlich deterministischer externer
+  Änderung, Löschung und Ersetzung zwischen den Revisionsprüfungen für Update
+  und Append), paralleles Appending, schreibgeschützte Dateien, unlesbare
+  Dateien, nicht beschreibbare Verzeichnisse, keine zurückbleibenden temporären
+  Dateien.
 - `security_test.go`: Traversal über `..`, gemischte Trennzeichen, absolute
   Pfade, Laufwerks- und UNC-Pfade, Gerätenamen/Doppelpunkte, Symlinks auf
   externe Dateien und Verzeichnisse, interne Symlinks, kaputte Symlinks,

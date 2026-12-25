@@ -13,7 +13,7 @@ const HealthPath = "/healthz"
 // Version is the program version. It can be overridden at build time:
 //
 //	go build -ldflags "-X obsidian-mcp/internal/core.Version=1.2.3"
-var Version = "0.1.1"
+var Version = "0.1.2"
 
 // VersionLine returns the single line printed by the version command.
 func VersionLine() string {

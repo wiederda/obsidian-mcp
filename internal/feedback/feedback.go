@@ -96,9 +96,11 @@ type RevisionChecker func(path string) (revision string, exists bool, err error)
 // connections of its own.
 type Service struct {
 	store *storage.DB
-	// writeMu serializes the lookup and insert of AddFeedback in this process
-	// so search-history retention cannot remove the validated result between
-	// those two SQLite operations.
+	// writeMu serializes the final feedback insert of AddFeedback in this
+	// process. Atomicity against search-history retention (including other
+	// connections and processes) is enforced by the conditional insert in
+	// storage.InsertFeedback, not by this mutex. The initial lookup and the
+	// filesystem revision check run outside writeMu.
 	writeMu     sync.Mutex
 	unavailable atomic.Bool
 }
@@ -141,18 +143,31 @@ func (s *Service) Ping(ctx context.Context) error {
 	return nil
 }
 
+// RecordSearchResult reports the outcome of the retention pass that follows a
+// successfully stored search. RetentionError is set only when the search and
+// its results were stored but the subsequent retention failed; it must be
+// treated as a diagnostic and not as a failure of the search storage.
+type RecordSearchResult struct {
+	Pruned         int64
+	RetentionError error
+}
+
 // RecordSearch persists a search invocation and the identity of its results
 // so that later feedback can be validated against it. Only paths, IDs and
 // content revisions are stored, never Markdown content.
-func (s *Service) RecordSearch(resp *search.Response) error {
+//
+// A successful return with a non-nil RetentionError means the search was
+// stored completely and only the post-commit retention failed. A non-nil error
+// means the search was not stored and retention was not run.
+func (s *Service) RecordSearch(resp *search.Response) (RecordSearchResult, error) {
 	if !s.available() {
-		return ErrUnavailable
+		return RecordSearchResult{}, ErrUnavailable
 	}
 	if resp == nil {
-		return errors.New("feedback: search response must not be nil")
+		return RecordSearchResult{}, errors.New("feedback: search response must not be nil")
 	}
 	if resp.SearchID == "" {
-		return errors.New("feedback: search ID must not be empty")
+		return RecordSearchResult{}, errors.New("feedback: search ID must not be empty")
 	}
 	results := make([]storage.SearchResultRecord, 0, len(resp.Results))
 	for _, r := range resp.Results {
@@ -167,12 +182,19 @@ func (s *Service) RecordSearch(resp *search.Response) error {
 			Revision:   r.Revision,
 		})
 	}
-	return s.store.RecordSearch(storage.SearchRecord{
+	outcome, err := s.store.RecordSearch(storage.SearchRecord{
 		SearchID:  resp.SearchID,
 		Query:     resp.Query,
 		Mode:      string(resp.Mode),
 		CreatedAt: time.Now().UTC(),
 	}, results)
+	if err != nil {
+		return RecordSearchResult{}, err
+	}
+	return RecordSearchResult{
+		Pruned:         outcome.Pruned,
+		RetentionError: outcome.RetentionError,
+	}, nil
 }
 
 // AddFeedback validates and stores one feedback event. Every call creates a
@@ -205,21 +227,12 @@ func (s *Service) AddFeedback(req FeedbackRequest, check RevisionChecker) (Feedb
 		return Feedback{}, ErrUnknownResult
 	}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
+	// The first database lookup and the filesystem revision check run
+	// outside writeMu, so a slow file check does not block other feedback
+	// calls for the same process.
 	result, err := s.store.LookupSearchResult(searchID, resultID)
 	if err != nil {
-		switch {
-		case errors.Is(err, storage.ErrSearchNotFound):
-			return Feedback{}, ErrUnknownSearch
-		case errors.Is(err, storage.ErrResultNotFound):
-			return Feedback{}, ErrUnknownResult
-		case errors.Is(err, storage.ErrResultMismatch):
-			return Feedback{}, ErrResultMismatch
-		default:
-			return Feedback{}, err
-		}
+		return Feedback{}, mapFeedbackStorageError(err)
 	}
 
 	if check != nil {
@@ -235,6 +248,14 @@ func (s *Service) AddFeedback(req FeedbackRequest, check RevisionChecker) (Feedb
 		}
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	// storage.InsertFeedback atomically checks the recorded result identity
+	// (search ID, result ID, path, document ID and revision) and inserts the
+	// feedback in one SQLite statement. A concurrent retention therefore either
+	// runs before the insert (no feedback, specific missing-result error) or
+	// after it (the referenced search is retained because feedback exists).
 	rec, err := s.store.InsertFeedback(storage.FeedbackRecord{
 		SearchID:    result.SearchID,
 		ResultID:    result.ResultID,
@@ -246,9 +267,28 @@ func (s *Service) AddFeedback(req FeedbackRequest, check RevisionChecker) (Feedb
 		CreatedAt:   time.Now().UTC(),
 	})
 	if err != nil {
-		return Feedback{}, err
+		return Feedback{}, mapFeedbackStorageError(err)
 	}
 	return feedbackFromStorage(rec), nil
+}
+
+// mapFeedbackStorageError maps stable storage errors to the existing
+// validation errors of the feedback API. Other storage or SQLite errors are
+// returned unchanged so genuine database failures remain distinguishable from
+// missing or changed search results.
+func mapFeedbackStorageError(err error) error {
+	switch {
+	case errors.Is(err, storage.ErrSearchNotFound):
+		return ErrUnknownSearch
+	case errors.Is(err, storage.ErrResultNotFound):
+		return ErrUnknownResult
+	case errors.Is(err, storage.ErrResultMismatch):
+		return ErrResultMismatch
+	case errors.Is(err, storage.ErrResultIdentityMismatch):
+		return ErrDocumentChanged
+	default:
+		return err
+	}
 }
 
 // HistoryForDocument returns all feedback events for a vault-relative path in

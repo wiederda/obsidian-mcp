@@ -20,7 +20,10 @@ Wesentliche Typen und Funktionen:
 svc := feedback.New(store)
 
 // Suchvorgang und Ergebnis-Identitäten für spätere Zuordnung speichern.
-err := svc.RecordSearch(resp)
+// outcome.RetentionError meldet einen Fehler der nachgelagerten Retention
+// getrennt; ein Fehler von RecordSearch bedeutet, dass die Suche nicht
+// gespeichert wurde.
+outcome, err := svc.RecordSearch(resp)
 
 // Ausdrückliches Feedback speichern (jeder Aufruf erzeugt ein neues Ereignis).
 fb, err := svc.AddFeedback(feedback.FeedbackRequest{
@@ -40,11 +43,23 @@ weights, err := svc.SearchWeights()                         // Gewichte für Suc
 
 - `RecordSearch` speichert nur Such-ID, Suchbegriff, Modus, Zeitpunkt sowie
   Ergebnis-ID, relativen Pfad, Dokument-ID und Inhalts-Hash (Revision) der
-  zurückgegebenen Ergebnisse – keine Markdown-Inhalte.
+  zurückgegebenen Ergebnisse – keine Markdown-Inhalte. Die Suche wird in einer
+  Transaktion gespeichert; erst nach erfolgreichem Commit läuft die Retention.
+  Ein Fehler vor oder beim Commit wird als Fehler zurückgegeben, speichert
+  nichts und führt keine Retention aus. Scheitert die Retention nach dem
+  Commit, bleibt die Suche vollständig gespeichert; der Aufruf liefert keinen
+  Fehler, sondern meldet den Retention-Fehler separat in
+  `RecordSearchResult.RetentionError`. Es erfolgt keine zweite Speicherung und
+  kein automatischer Wiederholungsversuch.
 - `AddFeedback` prüft Bewertungswert, Länge der Begründung (höchstens 2000
   Unicode-Zeichen), Zuordnung von Such-ID und Ergebnis-ID sowie – sofern ein
   `RevisionChecker` übergeben wird – Existenz und unveränderte Revision der
-  Datei. Bei einem Fehler wird nichts gespeichert.
+  Datei. Bei einem Fehler wird nichts gespeichert. Die erste Datenbankprüfung
+  und die Dateirevisionsprüfung laufen ohne den prozessweiten Schreib-Mutex
+  `writeMu`. Die abschließende Speicherung nutzt unter `writeMu` ein atomares
+  bedingtes `INSERT ... SELECT ... RETURNING` in `internal/storage`, das die
+  Ergebnisidentität in SQLite prüft und einfügt (`internal/feedback/feedback.go`,
+  `internal/storage/storage.go`).
 - Ein Dokument bzw. ein Suchergebnis darf mehrfach bewertet werden. Jede
   Bewertung ist ein eigenständiges, unveränderliches Ereignis; vorhandene
   Bewertungen werden nie überschrieben.
@@ -53,6 +68,55 @@ weights, err := svc.SearchWeights()                         // Gewichte für Suc
 - `ErrInvalidRating`, `ErrReasonTooLong`, `ErrUnknownSearch`, `ErrUnknownResult`,
   `ErrResultMismatch`, `ErrDocumentChanged`, `ErrDocumentMissing` und
   `ErrUnavailable` sind stabile Fehlerwerte der API.
+
+### Ablauf von `AddFeedback` und atomare Speicherung
+
+1. Das Suchergebnis wird ohne `writeMu` geladen und die Zuordnung von
+   Such-ID/Ergebnis-ID validiert.
+2. Der optionale `RevisionChecker` wird ohne `writeMu` und ohne
+   Datenbanktransaktion aufgerufen. Langsame Dateizugriffe (z. B. große Dateien
+   oder ein nicht erreichbarer NAS) halten daher keine anderen Feedback-Aufrufe
+   desselben Prozesses auf. Fehlende, geänderte oder wegen eines
+   Dateisystemfehlers nicht prüfbare Dokumente brechen ab, ohne etwas zu
+   speichern.
+3. Unter `writeMu` ruft `AddFeedback` `storage.InsertFeedback` mit den zuvor
+   geprüften Werten für Such-ID, Ergebnis-ID, Pfad, Dokument-ID und Revision
+   auf. `InsertFeedback` führt ein einzelnes bedingtes
+   `INSERT ... SELECT ... RETURNING` aus: Eingefügt wird nur, wenn der
+   referenzierte Datensatz in `search_results` weiterhin mit allen fünf
+   Identitätsmerkmalen vorhanden ist. SQLite führt Prüfung und Einfügen als
+   einen atomaren Schreibvorgang aus; innerhalb des Locks und der
+   Datenbankoperation finden keine Dateisystemzugriffe statt.
+
+Wird das Suchergebnis während der Dateiprüfung oder unmittelbar davor durch
+Suchhistorien-Retention entfernt (im selben Prozess, über eine andere
+Verbindung oder einen anderen Prozess), liefert das bedingte Insert keine Zeile.
+Der Storage-Code stellt die Ursache anschließend fest und meldet den passenden
+bestehenden Fehler (`ErrUnknownSearch`, `ErrUnknownResult`, `ErrResultMismatch`
+oder bei abweichender Identität `ErrResultIdentityMismatch`). `AddFeedback`
+bildet diese auf `ErrUnknownSearch`, `ErrUnknownResult`, `ErrResultMismatch`
+bzw. `ErrDocumentChanged` ab; es wird nichts gespeichert. Ein Foreign-Key-Fehler
+entsteht in diesem Fall nicht. Tatsächliche SQLite-Fehler (z. B.
+`CHECK`-Constraint, geschlossene oder nicht verfügbare Datenbank) werden
+unverändert weitergereicht und nicht als Retention-Konflikt ausgegeben.
+
+### Atomarität gegenüber der Suchhistorien-Retention
+
+Die Retention (`PruneSearchHistory`) verwendet den `writeMu` des
+Feedback-Service nicht und wirkt auch über mehrere Verbindungen und Prozesse.
+Die Atomarität stützt sich daher nicht auf den Go-Mutex, sondern auf SQLite:
+
+- **Feedback zuerst:** Das bedingte Insert committet das Feedback. Eine danach
+  laufende Retention sieht die Referenz in `feedback` und erhält die Suche samt
+  Ergebnissen.
+- **Retention zuerst:** Das Löschen entfernt Suche und Ergebnisse (per
+  Cascade). Das bedingte Insert findet kein passendes Suchergebnis mehr, fügt
+  kein Feedback ein und liefert einen der oben genannten spezifischen Fehler.
+
+Da beide Vorgänge einzelne SQLite-Schreibanweisungen sind, serialisiert SQLite
+sie auch bei zwei unabhängig geöffneten Verbindungen auf dieselbe Datei. Es
+entstehen weder Feedback für ein entferntes Ergebnis noch verwaiste oder
+doppelte Ereignisse.
 
 ## Scoreberechnung
 
@@ -176,6 +240,19 @@ auf. Damit die Datenbank im Dauerbetrieb nicht unbegrenzt wächst, bereinigt
   Feedback-Ereignisse selbst werden **nie** durch die Aufbewahrung gelöscht.
 - Die zugehörigen `search_results` werden per `ON DELETE CASCADE` mit dem
   Suchvorgang entfernt.
+- Die Retention nimmt den `writeMu` des Feedback-Service nicht; die
+  atomare Reihenfolge gegenüber `AddFeedback` stellt das bedingte Insert in
+  SQLite her (siehe oben).
+- Speicherung und Retention werden getrennt behandelt: Ein Fehler der
+  Retention nach erfolgreichem Commit wird über
+  `RecordSearchResult.RetentionError` gemeldet und nicht als Fehler der
+  Suchspeicherung. Suche und Suchergebnisse bleiben dabei vollständig erhalten;
+  es gibt keine zweite Speicherung und keine automatischen Wiederholungen. Die
+  MCP-Schicht protokolliert einen solchen Fehler als Warnung
+  (`cannot prune search history`) und markiert den SQLite-Speicher dadurch
+  nicht als nicht verfügbar; `vault_search` liefert weiterhin seine
+  Suchergebnisse. Ein Fehler beim Speichern selbst verhindert die Ausführung
+  der Retention und hinterlässt keine teilweise gespeicherten Suchergebnisse.
 
 ## MCP-Tool `vault_feedback`
 
@@ -197,7 +274,7 @@ serverseitig aus dem aufgezeichneten Suchergebnis gelesen; zusätzliche
 Argumente werden von der Schemaprüfung abgelehnt. Der Client kann daher weder
 eine beliebige Ergebnis-ID noch einen fremden Dokumentpfad bewerten.
 
-Ausgabe:
+Ausgabe bei erfolgreicher Score-Berechnung:
 
 ```json
 {
@@ -212,9 +289,43 @@ Ausgabe:
 }
 ```
 
-`score_after` ist der aktuelle, revisionsgenaue Score des bewerteten Dokuments
-nach dem Speichern des Ereignisses. Jeder erfolgreiche Aufruf erzeugt ein neues
-Ereignis und überschreibt keine frühere Bewertung.
+Schlägt die Score-Berechnung nach erfolgreicher Speicherung fehl, bleibt der
+Tool-Aufruf erfolgreich (kein Fehlerergebnis), und die Antwort sieht so aus:
+
+```json
+{
+  "feedback_id": 1,
+  "search_id": "...",
+  "result_id": "...",
+  "path": "notes/a.md",
+  "rating": "useful",
+  "reason": "hilfreiche Erklärung",
+  "created_at": "2026-...",
+  "score_after": null,
+  "score_error": "storage_error"
+}
+```
+
+- `score_after` ist der aktuelle, revisionsgenaue Score des bewerteten
+  Dokuments nach dem Speichern des Ereignisses, wenn ein gültiger Score
+  vorliegt. Jeder erfolgreiche Aufruf erzeugt ein neues Ereignis und
+  überschreibt keine frühere Bewertung.
+- `score_after` ist `null`, wenn kein gültiger Score existiert (z. B. nur
+  neutrale Bewertungen, `Score.Valid == false`; dann fehlt `score_error`) oder
+  wenn die Score-Berechnung fehlschlägt (dann ist `score_error` gesetzt).
+- `score_error` ist eine maschinenlesbare Fehlerkennung und wird nur bei einer
+  fehlgeschlagenen Score-Berechnung ausgegeben; derzeit ist der Wert
+  `storage_error` (Fehler der SQLite-/Storage-Schicht). Der rohe Fehler wird
+  nur protokolliert.
+- Ein gültiger Score von `0` (z. B. eine positive und eine negative Bewertung)
+  bleibt `"score_after": 0` und ist damit eindeutig von `null` mit `score_error`
+  zu unterscheiden.
+- Bei einem Score-Fehler bleibt das bereits gespeicherte Feedback-Ereignis
+  erhalten; es wird nicht zurückgerollt und nicht ein zweites Mal gespeichert.
+  Die bestehende erfolgreiche Antwort wird beibehalten; ein zusätzliches
+  `success`-Feld ist nicht nötig, weil das nicht gesetzte `isError` und die
+  Feedback-Daten (`feedback_id`, Pfad, Bewertung) die erfolgreiche Speicherung
+  belegen.
 
 ### Fehlerfälle
 
@@ -231,7 +342,10 @@ Ereignis und überschreibt keine frühere Bewertung.
 
 Fehlermeldungen enthalten keine absoluten Pfade oder rohen Betriebssystem- bzw.
 SQLite-Fehlertexte; diese werden nur auf STDERR protokolliert. Ein ungültiger
-oder fehlgeschlagener Aufruf speichert nichts.
+oder fehlgeschlagener Aufruf speichert nichts. Ein Fehler der Score-Abfrage nach
+erfolgreicher Speicherung ist kein Tool-Fehlerergebnis; er wird ausschließlich
+über `score_after: null` und `score_error` in der erfolgreichen Antwort
+gemeldet.
 
 ## Tests
 
@@ -240,17 +354,41 @@ kompilierbar) decken ab:
 
 - `internal/storage/storage_test.go`: Initialisierung, Migrationen,
   WAL-Modus, Integritätsprüfung, Wiederöffnen, beschädigte Datenbank,
-  zukünftige Schema-Version, Transaktions-Rollback, Zuordnung und Historie.
+  zukünftige Schema-Version, Transaktions-Rollback, Zuordnung und Historie;
+  atomares Einfügen vor bzw. nach Retention mit zwei unabhängig geöffneten
+  Handles (Suche bleibt erhalten bzw. kein Feedback und spezifischer
+  Fehler statt Foreign-Key-Fehler), Ablehnung abweichender Pfade,
+  Dokument-IDs und Revisionen, Unterscheidung von `CHECK`-Constraint- und
+  Verbindungsfehlern, getrennte Behandlung von Suchspeicherung und Retention
+  (erfolgreiche Retention, deterministisch per SQLite-Trigger fehlgeschlagene
+  Retention ohne Verlust der gespeicherten Suche und Ergebnisse, keine
+  Retention bei fehlgeschlagener Speicherung) sowie parallele Schreibzugriffe
+  beider Handles.
 - `internal/feedback/feedback_test.go`: alle Bewertungswerte, Begründung,
   mehrfache Bewertungen, unveränderte Historie, Score-Tabelle, Bonusformel,
-  unbekannte/falsche IDs, geänderte/gelöschte Dokumente, historische Bewertung
-  nach Löschung, Suchintegration (positiv, negativ, neutral, neue Dokumente,
-  unveränderte Treffermenge, Revisionsbindung) sowie parallele Schreib- und
-  Lesezugriffe.
+  unbekannte/falsche IDs, geänderte/gelöschte Dokumente, Fehler der
+  Revisionsprüfung, historische Bewertung nach Löschung, Entfernen des
+  Suchergebnisses durch Retention auf einer zweiten Verbindung während der
+  Dateiprüfung, blockierender `RevisionChecker` außerhalb von `writeMu` mit
+  parallel abschließendem zweitem Feedback-Aufruf und genau einer Speicherung
+  je Aufruf, Fehlerabbildung der Storage-Ergebnisse, getrennte Meldung eines
+  deterministischen Retention-Fehlers bei gespeicherter Suche, Suchintegration
+  (positiv, negativ, neutral, neue Dokumente, unveränderte Treffermenge,
+  Revisionsbindung) sowie parallele Schreib- und Lesezugriffe.
+- `internal/mcp/search_tools_test.go`: `vault_search` bleibt bei einem
+  Retention-Fehler erfolgreich, protokolliert die Warnung, markiert den
+  SQLite-Speicher nicht als nicht verfügbar und lässt Feedback zur
+  gespeicherten Suche zu.
 - `internal/mcp/feedback_tools_test.go`: MCP-Tool `vault_feedback`,
   strukturierte Fehlercodes, serverseitige Pfad-/Zuordnungsprüfung,
   Immunität gegen eingeschleusten Pfadparameter, Suche mit positivem und
-  negativem Feedback.
+  negativem Feedback, erfolgreiche Score-Berechnung inklusive gültigem Score
+  `0`, fehlgeschlagene Score-Abfrage nach erfolgreicher Speicherung
+  (`score_after: null`, `score_error`, keine Doppelspeicherung), nur neutrale
+  Bewertungen ohne gültigen Score sowie fehlgeschlagene Feedback-Speicherung.
+  Für die deterministische Simulation des Score-Abfragefehlers kann der
+  interne Tool-Zustand vor Serverstart über `newServer` angepasst werden; die
+  öffentliche API bleibt unverändert.
 - `cmd/obsidian-mcp/stdio_test.go`: End-to-End-Aufruf über STDIO inklusive
   Suche, Feedback, Datenbankanlage und Fehlerfall bei beschädigter Datenbank.
 
@@ -262,5 +400,9 @@ kompilierbar) decken ab:
   oder Kürzung von Feedback-Ereignissen.
 - Es gibt keine automatischen Bewertungen, keine semantische Suche und keine
   externen Feedbackdienste.
+- Eine nach erfolgreichem Commit fehlgeschlagene Retention wird nur
+  diagnostiziert (Rückgabewert bzw. Warnungslog) und nicht automatisch
+  wiederholt; die gespeicherte Suche bleibt gültig. Die MCP-Schicht liefert
+  dem Client weiterhin nur die Suchergebnisse.
 - Backup und Wiederherstellung der SQLite-Datei sind nicht Teil dieses
   Auftrags; die Datenbank liegt unabhängig vom Vault unter `storage.path`.

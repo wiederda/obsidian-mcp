@@ -263,7 +263,10 @@ func (t *tools) startMonitor(ctx context.Context) {
 	if interval <= 0 {
 		interval = DefaultMonitorInterval
 	}
+	done := make(chan struct{})
+	t.monitorDone = done
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
