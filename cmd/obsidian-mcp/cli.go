@@ -154,6 +154,13 @@ func runStdio(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		fmt.Fprintf(stderr, "%s: unexpected argument %q\n", core.Name, fs.Arg(0))
 		return exitUsage
 	}
+	// Only the real STDIO process belongs to a launching client. Injected
+	// streams can be used by an embedding process with a different lifetime.
+	if stdin == os.Stdin && stdout == os.Stdout {
+		var stop context.CancelFunc
+		ctx, stop = watchStdioParent(ctx)
+		defer stop()
+	}
 
 	cfg, code := loadConfig(*configPath, stderr)
 	if code != exitOK {

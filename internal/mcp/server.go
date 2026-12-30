@@ -146,9 +146,19 @@ func newServer(vault *filesystem.Vault, opts Options, configure func(*tools)) *s
 func Serve(ctx context.Context, srv *sdk.Server, stdin io.Reader, stdout io.Writer) error {
 	var transport sdk.Transport
 	if stdin == os.Stdin && stdout == os.Stdout {
-		// The production stdio command uses the SDK's STDIO transport
-		// (os.Stdin/os.Stdout, newline-delimited JSON).
-		transport = &sdk.StdioTransport{}
+		// A separate pipe lets cancellation close the transport even when
+		// the OS input pipe is still held open by another process. Closing
+		// os.Stdin itself can block on a pending Windows pipe read.
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		go func() {
+			_, err := io.Copy(writer, stdin)
+			_ = writer.CloseWithError(err)
+		}()
+		transport = &sdk.IOTransport{
+			Reader: reader,
+			Writer: nopWriteCloser{stdout},
+		}
 	} else {
 		// Injected streams are used for tests and embedding.
 		transport = &sdk.IOTransport{

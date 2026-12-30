@@ -69,6 +69,12 @@ ausschließlich **Linux AMD64** unterstützt.
 
 Der einfachste lokale Betrieb ist **STDIO**: Der MCP-Client startet
 `obsidian-mcp stdio` als Unterprozess und kommuniziert über STDIN/STDOUT.
+Beim Schließen von STDIN endet der Server. Zusätzlich überwacht er den
+unmittelbaren Elternprozess und beendet die Sitzung, sobald dieser endet.
+Das gilt auch bei weiterhin offener Eingabepipe. Unter Windows muss der
+Elternprozess dafür beim Start abfragbar sein. Kann er nicht geöffnet werden,
+bleibt die Beendigung über STDIN oder ein Abbruchsignal möglich.
+Der eigenständige HTTP-Server und Systemdienst bleiben unabhängig vom Client.
 Zusätzlich wird beim Start eine SQLite-Datenbank für Suchhistorie und Feedback
 angelegt und aktualisiert.
 
